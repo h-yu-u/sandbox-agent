@@ -1,0 +1,92 @@
+# API reference
+
+## sandboxd (inside each sandbox, port 49983)
+
+Auth: `Authorization: Bearer <token>`, `X-Sandbox-Token: <token>`, `?token=<token>` (also sets a
+`sandbox_token` cookie, for browser links) or that cookie. `GET /health` is open.
+Relative paths resolve against `/workspace`. Errors are `{"error": "..."}`.
+
+### Files
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/files/read?path=` | Raw bytes (supports Range) |
+| POST | `/files/write?path=&mode=0644&append=1` | Body = raw bytes; parents created |
+| GET | `/files/list?path=&recursive=1&max_depth=3&hidden=1` | Skips `node_modules`, `.git`, `.venv` when recursive |
+| GET | `/files/stat?path=` | |
+| POST | `/files/mkdir` | `{"path"}` |
+| POST | `/files/move` | `{"from","to"}` |
+| DELETE | `/files?path=&recursive=1` | Refuses `/` and the workspace root |
+| GET (WS) | `/files/watch?path=&recursive=1` | Messages `{"op":"create|write|remove|rename|chmod","path","time"}` |
+
+### Processes
+
+`CommandSpec`: `{"cmd": "shell string"}` or `{"args": ["bin","arg"]}`, plus optional `cwd`, `env`,
+`timeout_ms`, `stdin`, `name`. Commands run as user `agent` in their own process group.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/process/run` | Runs to completion (default timeout 10 min) → `{exit_code, stdout, stderr, duration_ms, timed_out}`. `?stream=1` → NDJSON `{"type":"stdout|stderr","data"}` … `{"type":"exit",...}` |
+| POST | `/process/start` | Background process → `{id, pid, status, ...}` |
+| GET | `/process` | List |
+| GET | `/process/{id or name}` | |
+| GET | `/process/{id}/logs?offset=0` | `{chunks, next_offset, status, exit_code}`; `&follow=1` streams NDJSON until exit. Last 1 MB kept |
+| POST | `/process/{id}/stdin?close=1` | Body = raw bytes |
+| POST | `/process/{id}/kill?signal=TERM|KILL|INT|HUP` | Kills the whole process group, escalates to KILL after 5 s |
+
+### Terminals
+
+`GET /pty?cols=&rows=&cwd=&cmd=` (WebSocket) opens a terminal; `GET /pty?session=<id>` reattaches
+and replays the last 256 KB. Server → client: first `{"type":"session","id"}`, then binary output,
+`{"type":"exit"}` at the end. Client → server: binary = keystrokes; text JSON
+`{"type":"resize","cols","rows"}` or `{"type":"input","data"}`. Sessions survive disconnects.
+`GET /pty/sessions`, `DELETE /pty/sessions/{id}`.
+
+### Browser (the Chromium shown in VNC)
+
+Element targets: `{"selector": "css"}`, `{"ref": "e12"}` from a snapshot, or `{"x":..,"y":..}`.
+
+| Method | Path | Body / notes |
+| --- | --- | --- |
+| POST | `/browser/goto` | `{"url","timeout_ms"}`; `localhost:3000` gets `http://` → `{url,title,loaded}` |
+| GET | `/browser/snapshot?format=text&max_lines=1500` | Accessibility tree: `- button "Save" [ref=e15]` |
+| POST | `/browser/click` | target + `button`, `clicks` |
+| POST | `/browser/type` | target (optional) + `text`, `clear`, `submit` (Enter) |
+| POST | `/browser/press` | `{"keys":["Control+a","Backspace","Enter"]}` |
+| POST | `/browser/scroll` | target (optional) + `dx`, `dy` (default 600 down) |
+| POST | `/browser/eval` | `{"expression"}` → `{"value"}` (promises awaited) |
+| GET | `/browser/screenshot?full_page=1&format=png|jpeg&quality=80` | Image bytes |
+| GET | `/browser/cdp` | `{http_url, ws_url}` for `chromium.connectOverCDP(http_url, {headers})` |
+| * | `/cdp/*` | Proxy to Chromium's DevTools endpoint (URLs in `/json*` rewritten) |
+
+### Ports, previews and human views
+
+| Path | Notes |
+| --- | --- |
+| `GET /ports?all=1` | Listening TCP ports from `/proc/net/tcp{,6}`; system services hidden unless `all=1` |
+| `/proxy/{port}/...` | Reverse proxy (HTTP + WebSocket) to `127.0.0.1:{port}`, prefix stripped |
+| any path + header `X-Sandbox-Port: N` | Same, path kept (used by preview hosts) |
+| `/vnc/vnc.html?token=..&autoconnect=1&resize=remote&path=vnc/websockify` | noVNC |
+| `/ide/?token=..` | code-server (if installed) |
+
+## sandbox-manager (host, default 127.0.0.1:8080)
+
+Auth: `Authorization: Bearer $MANAGER_API_KEY`.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/v1/sandboxes` | `{image, runtime, memory_mb, cpus, idle_timeout_s, on_idle: pause|delete, env, metadata}` (all optional) → sandbox with `token`, `api_url`, `vnc_url`, `ide_url`, `preview_url` |
+| GET | `/v1/sandboxes` | List |
+| GET | `/v1/sandboxes/{id}` | `state`: running, paused, stopped |
+| POST | `/v1/sandboxes/{id}/pause` · `/resume` · `/keepalive` | |
+| DELETE | `/v1/sandboxes/{id}?keep_workspace=1` | Workspace volume removed unless kept |
+| * | `/v1/sandboxes/{id}/api/*` | Proxy to sandboxd. With the manager key the sandbox token is injected; otherwise the sandbox token is required. Paused sandboxes resume automatically |
+| * | Host `{port}-{id}.<preview-domain>` | Preview of a dev server; needs `?token=` once unless `--public-previews` |
+
+Idle sandboxes (no proxied request for `idle_timeout_s`, default 15 min, and no open
+terminal/stream) are paused (`docker pause`) or deleted.
+
+Manager flags (or env): `--image` (`SANDBOX_IMAGE`), `--runtime` (`SANDBOX_RUNTIME`, default
+`runsc`), `--allow-runtimes`, `--bind-host`, `--network`, `--memory-mb`, `--cpus`,
+`--idle-timeout`, `--on-idle`, `--public-url`, `--preview-domain` (default `localhost`),
+`--public-previews`.
