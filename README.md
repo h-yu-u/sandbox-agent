@@ -31,7 +31,8 @@
 | 目录 | 内容 |
 | --- | --- |
 | `cmd/sandboxd`, `internal/sandboxd` | 沙箱内守护进程（Go，单个静态二进制） |
-| `cmd/sandbox-manager`, `internal/manager` | 节点 / 单机管理服务：通过 Docker API 管理沙箱、转发 API、空闲回收、向控制面发心跳 |
+| `cmd/sandbox-manager`, `internal/manager` | 节点 / 单机管理服务：在 Docker 或 Kubernetes 上管理沙箱、转发 API、空闲回收、向控制面发心跳 |
+| `internal/kube`, `deploy/k8s` | Kubernetes 后端（Pod + PVC + RuntimeClass）和部署清单，见 [docs/kubernetes.md](docs/kubernetes.md)，其中也包括 Kata/Firecracker 和内存快照 |
 | `cmd/controlplane`, `internal/controlplane` | 控制面：组织、API Key、配额、模板、调度、节点对账、空闲回收、审计、用量（PostgreSQL + Redis） |
 | `cmd/gateway`, `internal/gateway` | 网关：按子域名路由到沙箱和预览，校验访问令牌，暂停时自动唤醒 |
 | `internal/accesstoken`, `internal/routes` | 访问令牌签名、控制面与网关之间的 Redis 约定 |

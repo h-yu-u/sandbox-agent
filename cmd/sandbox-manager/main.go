@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/h-yu-u/sandbox-agent/internal/docker"
+	"github.com/h-yu-u/sandbox-agent/internal/kube"
 	"github.com/h-yu-u/sandbox-agent/internal/manager"
 )
 
@@ -58,6 +59,14 @@ func main() {
 	flag.StringVar(&hb.Name, "node-name", env("NODE_NAME", ""), "node name (default: hostname)")
 	flag.StringVar(&hb.AdvertiseURL, "advertise-url", env("NODE_ADVERTISE_URL", ""), "URL the control plane and gateway use to reach this node")
 	flag.IntVar(&hb.Capacity, "capacity", envInt("NODE_CAPACITY", 20), "maximum sandboxes on this node")
+	backend := flag.String("backend", env("SANDBOX_BACKEND", "docker"), "where sandboxes run: docker or kubernetes")
+	kubeAPI := flag.String("kube-api", env("KUBE_API", ""), "Kubernetes API URL without auth, e.g. http://127.0.0.1:8001 from `kubectl proxy` (default: in-cluster service account)")
+	var kcfg manager.K8sConfig
+	flag.StringVar(&kcfg.Namespace, "k8s-namespace", env("K8S_NAMESPACE", "sandboxes"), "namespace for sandbox pods")
+	runtimeClasses := flag.String("k8s-runtime-classes", env("K8S_RUNTIME_CLASSES", "runsc=gvisor"), "sandbox runtime -> RuntimeClass, e.g. runsc=gvisor,kata=kata-qemu (a runtime not listed uses the cluster default)")
+	flag.StringVar(&kcfg.StorageClass, "k8s-storage-class", env("K8S_STORAGE_CLASS", ""), "StorageClass for workspaces (default: cluster default)")
+	flag.StringVar(&kcfg.WorkspaceSize, "k8s-workspace-size", env("K8S_WORKSPACE_SIZE", "10Gi"), "workspace volume size")
+	flag.StringVar(&kcfg.PullPolicy, "k8s-pull-policy", env("K8S_PULL_POLICY", "IfNotPresent"), "image pull policy")
 	flag.StringVar(&cfg.EgressProxy, "egress-proxy", env("SANDBOX_EGRESS_PROXY", ""), "egress proxy URL as sandboxes see it, e.g. http://egress:3128 (requires --network to be an internal Docker network)")
 	flag.Parse()
 
@@ -92,8 +101,8 @@ func main() {
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if cfg.EgressProxy != "" {
 		cfg.EgressSecret = []byte(env("EGRESS_SECRET", os.Getenv("INTERNAL_SECRET")))
-		if len(cfg.EgressSecret) < 16 || cfg.Network == "" {
-			log.Error("--egress-proxy needs --network (an internal Docker network) and EGRESS_SECRET or INTERNAL_SECRET")
+		if len(cfg.EgressSecret) < 16 || (cfg.Network == "" && *backend == "docker") {
+			log.Error("--egress-proxy needs EGRESS_SECRET or INTERNAL_SECRET, and with Docker --network (an internal network)")
 			os.Exit(1)
 		}
 	}
@@ -104,12 +113,35 @@ func main() {
 		log.Warn("runtime runc: sandboxes are plain containers; use runsc (gVisor) for untrusted code")
 	}
 
-	d, err := docker.New(*dockerHost)
-	if err != nil {
-		log.Error("docker client", "err", err)
+	var m *manager.Manager
+	switch *backend {
+	case "docker":
+		d, err := docker.New(*dockerHost)
+		if err != nil {
+			log.Error("docker client", "err", err)
+			os.Exit(1)
+		}
+		m = manager.New(cfg, d, log)
+	case "kubernetes", "k8s":
+		kc := kube.New(*kubeAPI)
+		if *kubeAPI == "" {
+			var err error
+			if kc, err = kube.InCluster(); err != nil {
+				log.Error("kubernetes client", "err", err)
+				os.Exit(1)
+			}
+		}
+		kcfg.RuntimeClass = map[string]string{}
+		for _, kv := range strings.Split(*runtimeClasses, ",") {
+			if k, v, ok := strings.Cut(strings.TrimSpace(kv), "="); ok {
+				kcfg.RuntimeClass[k] = v
+			}
+		}
+		m = manager.NewWithBackend(cfg, manager.NewK8sBackend(cfg, kcfg, kc), log)
+	default:
+		log.Error("unknown --backend", "backend", *backend)
 		os.Exit(1)
 	}
-	m := manager.New(cfg, d, log)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
@@ -133,7 +165,7 @@ func main() {
 		_ = srv.Shutdown(sctx)
 	}()
 	eff := m.Config()
-	log.Info("sandbox-manager listening", "addr", *addr, "image", eff.Image, "runtime", eff.Runtime,
+	log.Info("sandbox-manager listening", "addr", *addr, "backend", *backend, "image", eff.Image, "runtime", eff.Runtime,
 		"idle_timeout", eff.IdleTimeout, "on_idle", eff.OnIdle, "preview_domain", hcfg.PreviewDomain)
 	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		log.Error("server failed", "err", err)

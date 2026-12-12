@@ -1,0 +1,169 @@
+# sandbox-manager on Kubernetes: sandboxes run as pods in the "sandboxes"
+# namespace (gVisor RuntimeClass, PVC workspace); only the manager and the
+# egress proxy may talk to them. See docs/kubernetes.md.
+#
+#   kubectl create namespace sandbox-system
+#   kubectl -n sandbox-system create secret generic sandbox-agent \
+#     --from-literal=MANAGER_API_KEY=$(openssl rand -hex 24) \
+#     --from-literal=INTERNAL_SECRET=$(openssl rand -hex 32)
+#   kubectl apply -f deploy/k8s/sandbox-agent.yaml
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sandboxes
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-manager
+  namespace: sandbox-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sandbox-manager
+  namespace: sandboxes
+rules:
+  - apiGroups: [""]
+    resources: [pods, secrets, persistentvolumeclaims]
+    verbs: [get, list, watch, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandbox-manager
+  namespace: sandboxes
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: sandbox-manager}
+subjects: [{kind: ServiceAccount, name: sandbox-manager, namespace: sandbox-system}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-manager
+  namespace: sandbox-system
+spec:
+  replicas: 1 # one manager per namespace (idle tracking is in memory)
+  strategy: {type: Recreate}
+  selector: {matchLabels: {app: sandbox-manager}}
+  template:
+    metadata:
+      labels: {app: sandbox-manager}
+    spec:
+      serviceAccountName: sandbox-manager
+      containers:
+        - name: manager
+          image: sandbox-agent/server:dev
+          imagePullPolicy: IfNotPresent
+          command: [/usr/local/bin/sandbox-manager]
+          args: [--backend=kubernetes, --addr=:8080]
+          env:
+            - {name: SANDBOX_IMAGE, value: "sandbox-agent/sandbox:dev"}
+            - {name: SANDBOX_RUNTIME, value: runsc} # RuntimeClass via K8S_RUNTIME_CLASSES (runsc=gvisor)
+            - {name: K8S_NAMESPACE, value: sandboxes}
+            - {name: K8S_WORKSPACE_SIZE, value: 10Gi}
+            - {name: SANDBOX_EGRESS_PROXY, value: "http://egress.sandbox-system.svc.cluster.local:3128"}
+            - {name: PREVIEW_DOMAIN, value: ""}
+            - name: MANAGER_API_KEY
+              valueFrom: {secretKeyRef: {name: sandbox-agent, key: MANAGER_API_KEY}}
+            - name: INTERNAL_SECRET
+              valueFrom: {secretKeyRef: {name: sandbox-agent, key: INTERNAL_SECRET}}
+            # As a node of a control plane instead of standalone:
+            # - {name: CONTROLPLANE_URL, value: "http://controlplane.sandbox-system.svc:8080"}
+            # - {name: NODE_ADVERTISE_URL, value: "http://sandbox-manager.sandbox-system.svc:8080"}
+          ports: [{containerPort: 8080, name: http}]
+          readinessProbe: {httpGet: {path: /healthz, port: 8080}}
+          securityContext: {runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sandbox-manager
+  namespace: sandbox-system
+spec:
+  selector: {app: sandbox-manager}
+  ports: [{port: 8080, targetPort: 8080, name: http}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: egress
+  namespace: sandbox-system
+spec:
+  replicas: 2
+  selector: {matchLabels: {app: egress}}
+  template:
+    metadata:
+      labels: {app: egress}
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: egress
+          image: sandbox-agent/server:dev
+          imagePullPolicy: IfNotPresent
+          command: [/usr/local/bin/egress-proxy]
+          env:
+            - {name: EGRESS_ALLOW, value: "*"} # standalone: one allowlist for all
+            # With a control plane, per-org policies and credentials instead:
+            # - {name: CONTROLPLANE_URL, value: "http://controlplane.sandbox-system.svc:8080"}
+            - name: INTERNAL_SECRET
+              valueFrom: {secretKeyRef: {name: sandbox-agent, key: INTERNAL_SECRET}}
+          ports: [{containerPort: 3128, name: proxy}]
+          readinessProbe: {httpGet: {path: /healthz, port: 3128}}
+          securityContext: {runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: egress
+  namespace: sandbox-system
+spec:
+  selector: {app: egress}
+  ports: [{port: 3128, targetPort: 3128, name: proxy}]
+---
+# Sandboxes: no ingress except from the manager, no egress except the proxy and DNS.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandboxes-isolated
+  namespace: sandboxes
+spec:
+  podSelector: {matchLabels: {sandbox-agent/managed: "true"}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-system}}
+          podSelector: {matchLabels: {app: sandbox-manager}}
+      ports: [{port: 49983}]
+  egress:
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sandbox-system}}
+          podSelector: {matchLabels: {app: egress}}
+      ports: [{port: 3128}]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+---
+# The egress proxy may reach the internet but not the cluster's private ranges
+# (it also refuses private addresses itself). Adjust the CIDRs to your cluster.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: egress-proxy
+  namespace: sandbox-system
+spec:
+  podSelector: {matchLabels: {app: egress}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16, 100.64.0.0/10]
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    - to:
+        - podSelector: {} # the control plane, if it runs in this namespace
