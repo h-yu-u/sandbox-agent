@@ -71,5 +71,20 @@ jobs:
         run: |
           set -a; . deploy/.env; set +a
           scripts/e2e-sdk.sh
+      - name: Workbench e2e (Playwright)
+        run: |
+          set -a; . deploy/.env; set +a
+          mkdir -p /tmp/pw && cd /tmp/pw && npm init -y >/dev/null && npm i --no-audit --no-fund playwright@1 >/dev/null
+          npx playwright install --with-deps chromium >/dev/null
+          org=$(curl -fsS -H "Authorization: Bearer $ADMIN_API_KEY" -X POST http://127.0.0.1:8080/v1/admin/orgs -d '{"name":"wb-e2e","max_sandboxes":1,"with_api_key":true}')
+          mkdir -p /tmp/shots && cd "$GITHUB_WORKSPACE"
+          NODE_PATH=/tmp/pw/node_modules SANDBOX_API_KEY=$(echo "$org" | jq -r .api_key) SCREENSHOTS=/tmp/shots \
+            node scripts/e2e-workbench.cjs
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: workbench-screenshots
+          path: /tmp/shots
+          if-no-files-found: ignore
       - if: failure()
         run: docker compose -f deploy/docker-compose.yml --env-file deploy/.env logs --tail 100

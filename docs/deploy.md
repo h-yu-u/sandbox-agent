@@ -5,7 +5,7 @@
 | 组件 | 作用 | 默认端口 |
 | --- | --- | --- |
 | controlplane | 对外 API（组织、API Key、沙箱、模板、用量、审计），调度到节点，空闲回收 | 8080 |
-| gateway | `{id}.<域名>` 进入沙箱，`{port}-{id}.<域名>` 进入预览；校验访问令牌；暂停的沙箱有流量时自动唤醒 | 8000 |
+| gateway | `<域名>` 本身转发到控制面（Web 工作台和 `/v1` API，不暴露 `/internal`）；`{id}.<域名>` 进入沙箱，`{port}-{id}.<域名>` 进入预览；校验访问令牌；暂停的沙箱有流量时自动唤醒 | 8000 |
 | sandbox-manager（节点模式） | 在本机用 Docker + gVisor 跑沙箱，向控制面发心跳 | 8081（只监听内网） |
 | PostgreSQL、Redis | 元数据；路由表、活跃时间、审计流 | 5432、6379 |
 
@@ -34,6 +34,14 @@ curl -s -H "Authorization: Bearer $ADMIN_API_KEY" -X POST localhost:8080/v1/admi
 ```bash
 curl -s -H "Authorization: Bearer sk_..." -X POST localhost:8080/v1/sandboxes -d '{"template":"default"}'
 ```
+
+## Web 工作台
+
+浏览器打开 `http://sandbox.localhost:8000/`（线上是 `https://<SANDBOX_DOMAIN>/`），用组织的 API Key 登录。可以新建、暂停、恢复、删除沙箱；进入沙箱后左侧是文件树和后台进程，中间是编辑器、桌面（noVNC，和 agent 用的是同一个 Chromium）和端口预览，下方是终端（刷新页面会接回同一个终端会话）。
+
+工作台要从网关的根域名打开，而不是控制面的 8080 端口：这样它和 `{id}.<域名>`、`{port}-{id}.<域名>` 同站，预览和桌面 iframe 里的访问令牌 Cookie（SameSite=Lax）才会生效。
+
+浏览器端到端测试：`SANDBOX_API_KEY=sk_... node scripts/e2e-workbench.cjs`（需要 Playwright）。
 
 ## 域名和证书
 
