@@ -35,6 +35,7 @@
 | `cmd/controlplane`, `internal/controlplane` | 控制面：组织、API Key、配额、模板、调度、节点对账、空闲回收、审计、用量（PostgreSQL + Redis） |
 | `cmd/gateway`, `internal/gateway` | 网关：按子域名路由到沙箱和预览，校验访问令牌，暂停时自动唤醒 |
 | `internal/accesstoken`, `internal/routes` | 访问令牌签名、控制面与网关之间的 Redis 约定 |
+| `internal/web` | Web 工作台：沙箱列表、文件树、编辑器、终端（xterm.js）、桌面（noVNC）、端口预览 |
 | `pkg/sandbox` | Go 客户端 |
 | `cmd/sandbox-mcp` | MCP Server（stdio / Streamable HTTP），见 [docs/mcp.md](docs/mcp.md) |
 | `sdk/typescript`, `sdk/python` | TypeScript / Python SDK，见 [docs/sdk.md](docs/sdk.md) |
@@ -113,6 +114,8 @@ set -a; . deploy/.env; set +a
 scripts/e2e-platform.sh                   # 平台端到端测试
 scripts/e2e-sdk.sh                        # MCP、TypeScript、Python SDK 端到端测试
 ```
+
+浏览器打开 `http://sandbox.localhost:8000/`，用 API Key 登录 Web 工作台。
 
 接入 agent：MCP 见 [docs/mcp.md](docs/mcp.md)，代码里调用见 [docs/sdk.md](docs/sdk.md)。
 

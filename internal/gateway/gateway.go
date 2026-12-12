@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,6 +48,8 @@ type Gateway struct {
 	log    *slog.Logger
 	hc     *http.Client
 
+	app http.Handler // the bare domain: control plane API and workbench
+
 	mu      sync.Mutex
 	touched map[string]time.Time
 	waking  map[string]*sync.Mutex
@@ -60,8 +63,45 @@ func New(cfg Config, rt *routes.Store, log *slog.Logger) *Gateway {
 	if h, _, err := net.SplitHostPort(cfg.Domain); err == nil {
 		cfg.Domain = h
 	}
-	return &Gateway{cfg: cfg, routes: rt, log: log, hc: &http.Client{Timeout: 2 * time.Minute},
+	g := &Gateway{cfg: cfg, routes: rt, log: log, hc: &http.Client{Timeout: 2 * time.Minute},
 		touched: map[string]time.Time{}, waking: map[string]*sync.Mutex{}}
+	g.app = g.appProxy()
+	return g
+}
+
+// appProxy serves the bare domain from the control plane, so the workbench
+// is same-site with every {id}.<domain> and preview host (their Lax cookies
+// then work inside its iframes). Node-only /internal/ routes are not exposed.
+func (g *Gateway) appProxy() http.Handler {
+	target, err := url.Parse(g.cfg.ControlPlaneURL)
+	if err != nil || target.Host == "" {
+		return http.NotFoundHandler()
+	}
+	rp := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.SetXForwarded()
+			pr.Out.Host = target.Host
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			g.log.Warn("control plane unreachable", "err", err)
+			http.Error(w, "control plane unreachable", http.StatusBadGateway)
+		},
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(path.Clean("/"+r.URL.Path), "/internal/") {
+			http.NotFound(w, r)
+			return
+		}
+		rp.ServeHTTP(w, r)
+	})
+}
+
+func (g *Gateway) isAppHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	return strings.EqualFold(strings.TrimSuffix(host, "."), g.cfg.Domain)
 }
 
 // parseHost returns (port, id) for "{port}-{id}.<domain>" or ("", id)
@@ -99,6 +139,10 @@ func validID(id string) bool {
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	port, id, ok := g.parseHost(r.Host)
 	if !ok {
+		if g.isAppHost(r.Host) {
+			g.app.ServeHTTP(w, r)
+			return
+		}
 		if r.URL.Path == "/healthz" {
 			w.Write([]byte("ok"))
 			return

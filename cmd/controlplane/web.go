@@ -1,6 +1,10 @@
 package main
 
-import "net/http"
+import (
+	"net/http"
 
-// webHandler serves the web workbench (added in a later change).
-func webHandler() http.Handler { return nil }
+	"github.com/h-yu-u/sandbox-agent/internal/web"
+)
+
+// webHandler serves the web workbench at "/".
+func webHandler() http.Handler { return web.Handler() }

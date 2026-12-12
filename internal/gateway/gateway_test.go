@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -55,5 +56,32 @@ func TestAuthenticate(t *testing.T) {
 	r.Header.Set("Authorization", "Bearer some-app-token")
 	if _, _, err := g.authenticate(r, "abc"); err == nil {
 		t.Fatal("no token accepted")
+	}
+}
+
+func TestAppHostProxiesControlPlane(t *testing.T) {
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("cp:" + r.URL.Path + ":" + r.Header.Get("X-Forwarded-Host")))
+	}))
+	defer cp.Close()
+	g := New(Config{Domain: "sb.test:8000", ControlPlaneURL: cp.URL}, nil, nil)
+	for path, want := range map[string]string{
+		"/":                  "cp:/:sb.test:8000",
+		"/v1/me":             "cp:/v1/me:sb.test:8000",
+		"/internal/nodes/x":  "404",
+		"/a/../internal/foo": "404",
+	} {
+		req := httptest.NewRequest("GET", "http://sb.test:8000"+path, nil)
+		req.URL.Path = path
+		rec := httptest.NewRecorder()
+		g.ServeHTTP(rec, req)
+		got := rec.Body.String()
+		if want == "404" {
+			if rec.Code != 404 {
+				t.Errorf("%s: code %d, want 404", path, rec.Code)
+			}
+		} else if got != want {
+			t.Errorf("%s: got %q, want %q", path, got, want)
+		}
 	}
 }
