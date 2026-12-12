@@ -98,7 +98,7 @@ Org API: `Authorization: Bearer sk_...` (an org API key).
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/v1/me` | Org of the key |
-| POST | `/v1/sandboxes` | `{template, runtime, memory_mb, cpus, idle_timeout_s, on_idle, env, metadata}` (`image` only with `ALLOW_CUSTOM_IMAGES`) → 201 with `access_token`, `access_token_expires_at`, `urls{api,vnc,ide,preview,cdp}`. 429 at the org limit, 503 when no node has room |
+| POST | `/v1/sandboxes` | `{template, runtime, memory_mb, cpus, idle_timeout_s, on_idle, env, metadata, egress_allow}` (`image` only with `ALLOW_CUSTOM_IMAGES`) → 201 with `access_token`, `access_token_expires_at`, `urls{api,vnc,ide,preview,cdp}`. 429 at the org limit, 503 when no node has room |
 | GET | `/v1/sandboxes` | Live sandboxes of the org |
 | GET | `/v1/sandboxes/{id}` | With a fresh access token and URLs |
 | DELETE | `/v1/sandboxes/{id}` | |
@@ -106,14 +106,18 @@ Org API: `Authorization: Bearer sk_...` (an org API key).
 | POST | `/v1/sandboxes/{id}/access-token` | `{ttl_s}` (max 7 days) |
 | GET | `/v1/templates` | |
 | GET | `/v1/usage?from=&to=` | RFC 3339; default this month. Sandbox-seconds, vCPU-seconds, GB-seconds, per sandbox |
-| GET | `/v1/audit?sandbox_id=&before=&limit=` | Newest first; includes API calls seen by the gateway |
+| GET | `/v1/audit?sandbox_id=&before=&limit=` | Newest first; includes API calls seen by the gateway and `egress.denied` / `egress.credential` from the egress proxy |
+| GET | `/v1/egress` | The org's effective egress allowlist |
+| GET | `/v1/credentials` | Names, upstreams and header names (never values) |
+| PUT | `/v1/credentials/{name}` | `{upstream: "https://…", headers: {"x-api-key": "…"}}`; sandboxes call `http://{name}.cred/…` |
+| DELETE | `/v1/credentials/{name}` | |
 
 Admin API: `Authorization: Bearer $ADMIN_API_KEY`.
 
 | Method | Path |
 | --- | --- |
 | POST / GET | `/v1/admin/orgs` (`{name, max_sandboxes, with_api_key}`) |
-| PATCH | `/v1/admin/orgs/{id}` (`{max_sandboxes}`) |
+| PATCH | `/v1/admin/orgs/{id}` (`{max_sandboxes, egress_allow: [...], reset_egress}`) |
 | POST / GET | `/v1/admin/orgs/{id}/api-keys` |
 | DELETE | `/v1/admin/api-keys/{id}` (revoke) |
 | GET | `/v1/admin/nodes` · POST `/v1/admin/nodes/{name}/drain` (`{draining}`) |
@@ -122,7 +126,8 @@ Admin API: `Authorization: Bearer $ADMIN_API_KEY`.
 | GET | `/v1/admin/audit?org_id=` |
 
 Internal (`Authorization: Bearer $INTERNAL_SECRET`): `POST /internal/nodes/heartbeat`,
-`POST /internal/sandboxes/{id}/wake`.
+`POST /internal/sandboxes/{id}/wake`, `GET /internal/sandboxes/{id}/egress` (policy with decrypted
+credentials, for the egress proxy), `POST /internal/audit` (egress events).
 
 ## gateway (default :8000)
 

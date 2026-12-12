@@ -57,6 +57,7 @@ jobs:
           deploy/gen-secrets.sh >> deploy/.env
           echo SANDBOX_RUNTIME=runc >> deploy/.env
           docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+          sudo deploy/host-firewall.sh
       - name: Platform e2e
         run: |
           set -a; . deploy/.env; set +a
@@ -67,6 +68,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 22
+      - name: Egress control e2e
+        run: |
+          set -a; . deploy/.env; set +a
+          scripts/e2e-egress.sh
       - name: SDK and MCP e2e
         run: |
           set -a; . deploy/.env; set +a

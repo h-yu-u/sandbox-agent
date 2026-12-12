@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/h-yu-u/sandbox-agent/internal/docker"
+	"github.com/h-yu-u/sandbox-agent/internal/egress"
 )
 
 const (
@@ -49,6 +50,13 @@ type Config struct {
 	OnIdle         string        // "pause" (default) or "delete"
 	StartupTimeout time.Duration // how long to wait for sandboxd to answer
 	ReapInterval   time.Duration
+	// EgressProxy (e.g. "http://egress:3128") turns on egress control:
+	// sandboxes get HTTP(S)_PROXY with their own credentials and are
+	// expected to sit on an internal Network with no other route out.
+	// Ports are then not published; the manager reaches sandboxd at the
+	// container's address on that network.
+	EgressProxy  string
+	EgressSecret []byte
 }
 
 func (c *Config) setDefaults() {
@@ -256,6 +264,13 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Sandbox, erro
 		env = append(env, k+"="+v)
 	}
 
+	if m.cfg.EgressProxy != "" {
+		pu := egress.ProxyURL(m.cfg.EgressProxy, m.cfg.EgressSecret, id)
+		noProxy := "localhost,127.0.0.1,::1,.localhost"
+		env = append(env, "HTTP_PROXY="+pu, "HTTPS_PROXY="+pu, "http_proxy="+pu, "https_proxy="+pu,
+			"NO_PROXY="+noProxy, "no_proxy="+noProxy)
+	}
+
 	if err := m.d.CreateVolume(ctx, volumeName(id), map[string]string{labelManaged: "true", labelID: id}); err != nil {
 		return nil, fmt.Errorf("create workspace volume: %w", err)
 	}
@@ -275,6 +290,9 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Sandbox, erro
 		CapDrop:     []string{"ALL"},
 		CapAdd:      []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE", "AUDIT_WRITE"},
 		NetworkMode: m.cfg.Network,
+	}
+	if m.cfg.EgressProxy != "" {
+		host.PortBindings = nil
 	}
 	cid, err := m.d.CreateContainer(ctx, containerName(id), docker.ContainerConfig{
 		Image: image, Env: env, Labels: labels, Hostname: "sandbox",
@@ -361,6 +379,8 @@ func (m *Manager) fromContainer(c *docker.ContainerJSON) *Sandbox {
 			hostIP = "127.0.0.1"
 		}
 		sb.SandboxdURL = "http://" + net.JoinHostPort(hostIP, b[0].HostPort)
+	} else if n, ok := c.NetworkSettings.Networks[m.cfg.Network]; ok && n.IPAddress != "" {
+		sb.SandboxdURL = "http://" + net.JoinHostPort(n.IPAddress, strings.TrimSuffix(sandboxdPort, "/tcp"))
 	}
 	m.mu.Lock()
 	sb.LastActive = m.activity[sb.ID]

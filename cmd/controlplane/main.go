@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -35,7 +36,14 @@ func main() {
 	flag.DurationVar(&cfg.IdleTimeout, "idle-timeout", 15*time.Minute, "default idle timeout")
 	flag.StringVar(&cfg.OnIdle, "on-idle", env("ON_IDLE", "pause"), "pause or delete idle sandboxes")
 	flag.DurationVar(&cfg.TokenTTL, "token-ttl", time.Hour, "access token lifetime")
+	egressAllow := flag.String("default-egress-allow", env("DEFAULT_EGRESS_ALLOW", "*"), "comma-separated hosts sandboxes may reach by default (*.host for subdomains, * for any public host, empty for none)")
 	flag.Parse()
+	cfg.DefaultEgressAllow = []string{}
+	for _, h := range strings.Split(*egressAllow, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			cfg.DefaultEgressAllow = append(cfg.DefaultEgressAllow, h)
+		}
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	cfg.AdminAPIKey = os.Getenv("ADMIN_API_KEY")
