@@ -2,7 +2,7 @@ IMAGE ?= sandbox-agent/sandbox:dev
 # Extra flags for `docker build`, e.g. --build-arg INSTALL_CODE_SERVER=false
 BUILD_FLAGS ?=
 
-.PHONY: build test vet image server-image run-sandbox run-manager smoke up down clean
+.PHONY: build test vet image server-image run-sandbox run-manager smoke up down sdk e2e-sdk clean
 
 build: ## Build sandboxd and sandbox-manager into ./bin
 	CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...
@@ -12,7 +12,7 @@ test: ## Unit tests
 
 vet:
 	go vet ./...
-	@test -z "$$(gofmt -l cmd internal)" || (gofmt -l cmd internal; exit 1)
+	@test -z "$$(gofmt -l cmd internal pkg)" || (gofmt -l cmd internal pkg; exit 1)
 
 image: ## Build the all-in-one sandbox image
 	docker build $(BUILD_FLAGS) -f images/sandbox/Dockerfile -t $(IMAGE) .
@@ -35,6 +35,12 @@ run-manager: build ## Run the manager on 127.0.0.1:8080 (gVisor runtime)
 
 smoke: ## Smoke test a running sandbox (SANDBOX_URL, SANDBOX_TOKEN)
 	SANDBOX_URL=$${SANDBOX_URL:-http://127.0.0.1:49983} SANDBOX_TOKEN=$${SANDBOX_TOKEN:-dev} scripts/smoke-test.sh
+
+sdk: ## Build the TypeScript SDK
+	cd sdk/typescript && npm ci && npm run build
+
+e2e-sdk: ## Go/MCP, TypeScript and Python SDK tests against a running platform (ADMIN_API_KEY)
+	scripts/e2e-sdk.sh
 
 clean:
 	rm -rf bin

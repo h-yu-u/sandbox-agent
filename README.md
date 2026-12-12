@@ -35,10 +35,13 @@
 | `cmd/controlplane`, `internal/controlplane` | 控制面：组织、API Key、配额、模板、调度、节点对账、空闲回收、审计、用量（PostgreSQL + Redis） |
 | `cmd/gateway`, `internal/gateway` | 网关：按子域名路由到沙箱和预览，校验访问令牌，暂停时自动唤醒 |
 | `internal/accesstoken`, `internal/routes` | 访问令牌签名、控制面与网关之间的 Redis 约定 |
+| `pkg/sandbox` | Go 客户端 |
+| `cmd/sandbox-mcp` | MCP Server（stdio / Streamable HTTP），见 [docs/mcp.md](docs/mcp.md) |
+| `sdk/typescript`, `sdk/python` | TypeScript / Python SDK，见 [docs/sdk.md](docs/sdk.md) |
 | `deploy/` | docker compose 一键部署 |
 | `internal/docker` | 极简 Docker Engine API 客户端（不依赖官方 SDK） |
 | `images/sandbox` | All-in-One 沙箱镜像：Ubuntu 24.04 + Node 24 + Python 3.12 + pnpm/uv + Chromium + Xvfb + noVNC + code-server |
-| `scripts/smoke-test.sh`, `scripts/e2e-platform.sh` | 沙箱冒烟测试、平台端到端测试 |
+| `scripts/smoke-test.sh`, `scripts/e2e-platform.sh`, `scripts/e2e-sdk.sh` | 沙箱冒烟测试、平台端到端测试、SDK 与 MCP 端到端测试 |
 | `docs/api.md` | API 参考 |
 
 ## 快速开始
@@ -108,7 +111,10 @@ cp deploy/.env.example deploy/.env && deploy/gen-secrets.sh >> deploy/.env
 make up                                   # PostgreSQL、Redis、控制面 :8080、网关 :8000、一个节点
 set -a; . deploy/.env; set +a
 scripts/e2e-platform.sh                   # 平台端到端测试
+scripts/e2e-sdk.sh                        # MCP、TypeScript、Python SDK 端到端测试
 ```
+
+接入 agent：MCP 见 [docs/mcp.md](docs/mcp.md)，代码里调用见 [docs/sdk.md](docs/sdk.md)。
 
 详见 [docs/deploy.md](docs/deploy.md)。
 
