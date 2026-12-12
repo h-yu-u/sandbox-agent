@@ -4,3 +4,9 @@
 .DS_Store
 deploy/.env
 deploy/tls/
+node_modules/
+sdk/typescript/dist/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.venv/
