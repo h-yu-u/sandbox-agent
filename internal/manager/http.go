@@ -67,6 +67,11 @@ func (s *Server) apiKeyOK(r *http.Request) bool {
 	if s.cfg.APIKey == "" {
 		return true
 	}
+	// X-Node-Auth is used by the gateway so the client's own Authorization
+	// header can travel untouched to a previewed app.
+	if k := r.Header.Get("X-Node-Auth"); k != "" {
+		return subtle.ConstantTimeCompare([]byte(k), []byte(s.cfg.APIKey)) == 1
+	}
 	h := r.Header.Get("Authorization")
 	if !strings.HasPrefix(h, "Bearer ") {
 		return false
@@ -209,7 +214,17 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 
 // ---- proxying ----
 
-func (s *Server) proxyTo(w http.ResponseWriter, r *http.Request, sb *Sandbox, path, prefix string, injectToken bool, previewPort string) {
+// proxyOpts says how a request is forwarded to sandboxd.
+type proxyOpts struct {
+	path        string // path on sandboxd
+	prefix      string // public path prefix sandboxd is served under ("" = root)
+	injectToken bool   // add the sandbox token (caller authenticated another way)
+	previewPort string // forward to this port inside the sandbox (X-Sandbox-Port)
+	fwdHost     string // public host the client used ("" = the request's Host)
+	fwdProto    string // public scheme ("" = derived)
+}
+
+func (s *Server) proxyTo(w http.ResponseWriter, r *http.Request, sb *Sandbox, o proxyOpts) {
 	target, err := url.Parse(sb.SandboxdURL)
 	if err != nil || sb.SandboxdURL == "" {
 		writeError(w, http.StatusBadGateway, errors.New("sandbox has no reachable API address"))
@@ -220,20 +235,33 @@ func (s *Server) proxyTo(w http.ResponseWriter, r *http.Request, sb *Sandbox, pa
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			pr.SetURL(target)
-			pr.Out.URL.Path = path
+			pr.Out.URL.Path = o.path
 			pr.Out.URL.RawPath = ""
 			pr.Out.Host = pr.In.Host
 			pr.SetXForwarded()
+			if o.fwdHost != "" {
+				pr.Out.Host = o.fwdHost // dev servers check Host (e.g. vite allowedHosts)
+				pr.Out.Header.Set("X-Forwarded-Host", o.fwdHost)
+			}
+			if o.fwdProto != "" {
+				pr.Out.Header.Set("X-Forwarded-Proto", o.fwdProto)
+			}
 			pr.Out.Header.Del("X-Sandbox-Port")
+			pr.Out.Header.Del("X-Node-Auth")
 			pr.Out.Header.Del("X-Forwarded-Prefix")
-			if prefix != "" {
-				pr.Out.Header.Set("X-Forwarded-Prefix", prefix)
+			if o.prefix != "" {
+				pr.Out.Header.Set("X-Forwarded-Prefix", o.prefix)
 			}
-			if previewPort != "" {
-				pr.Out.Header.Set("X-Sandbox-Port", previewPort)
+			if o.previewPort != "" {
+				pr.Out.Header.Set("X-Sandbox-Port", o.previewPort)
 			}
-			if injectToken {
-				pr.Out.Header.Set("Authorization", "Bearer "+sb.Token)
+			if o.injectToken {
+				// X-Sandbox-Token, not Authorization, so an app's own
+				// Authorization header reaches a previewed dev server.
+				pr.Out.Header.Set("X-Sandbox-Token", sb.Token)
+				if s.cfg.APIKey != "" && pr.Out.Header.Get("Authorization") == "Bearer "+s.cfg.APIKey {
+					pr.Out.Header.Del("Authorization") // the manager key
+				}
 			} else if strings.HasPrefix(pr.Out.Header.Get("Authorization"), "Bearer ") && !s.isSandboxToken(pr.Out, sb) {
 				pr.Out.Header.Del("Authorization") // never forward the manager key
 			}
@@ -264,7 +292,19 @@ func (s *Server) handleProxy(w http.ResponseWriter, r *http.Request) {
 	if path == "" {
 		path = "/"
 	}
-	s.proxyTo(w, r, sb, path, prefix, s.apiKeyOK(r) && s.cfg.APIKey != "", "")
+	o := proxyOpts{path: path, prefix: prefix}
+	if s.cfg.APIKey != "" && s.apiKeyOK(r) {
+		// A trusted caller (the gateway in a multi-node setup) may say how
+		// the client reached it, and ask for a preview port.
+		o.injectToken = true
+		o.previewPort = r.Header.Get("X-Sandbox-Port")
+		o.fwdHost = r.Header.Get("X-Forwarded-Host")
+		o.fwdProto = r.Header.Get("X-Forwarded-Proto")
+		if p, ok := r.Header["X-Forwarded-Prefix"]; ok && len(p) > 0 {
+			o.prefix = strings.TrimSuffix(p[0], "/") // "/" means served at the root
+		}
+	}
+	s.proxyTo(w, r, sb, o)
 }
 
 // previewHost parses "{port}-{id}.<PreviewDomain>[:port]".
@@ -301,7 +341,7 @@ func (s *Server) handlePreview(w http.ResponseWriter, r *http.Request, port, id 
 	}
 	// Without PublicPreviews the visitor needs the sandbox token once
 	// (?token=...), after which sandboxd's cookie keeps them in.
-	s.proxyTo(w, r, sb, r.URL.Path, "", s.cfg.PublicPreviews, port)
+	s.proxyTo(w, r, sb, proxyOpts{path: r.URL.Path, injectToken: s.cfg.PublicPreviews, previewPort: port})
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

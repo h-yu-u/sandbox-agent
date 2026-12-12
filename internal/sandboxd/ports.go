@@ -155,11 +155,15 @@ func (s *Server) handlePorts(w http.ResponseWriter, r *http.Request) {
 // ---- reverse proxies ----
 
 // stripAuth removes sandboxd credentials so they never reach user code.
-func stripAuth(r *http.Request) {
-	r.Header.Del("Authorization")
+// The app's own Authorization header or ?token= parameter is kept unless it
+// is the sandbox token.
+func stripAuth(r *http.Request, token string) {
+	if token != "" && r.Header.Get("Authorization") == "Bearer "+token {
+		r.Header.Del("Authorization")
+	}
 	r.Header.Del("X-Sandbox-Token")
 	r.Header.Del("X-Sandbox-Port")
-	if q := r.URL.Query(); q.Has("token") {
+	if q := r.URL.Query(); token != "" && q.Get("token") == token {
 		q.Del("token")
 		r.URL.RawQuery = q.Encode()
 	}
@@ -181,7 +185,7 @@ func parsePort(p string) (int, error) {
 	return n, nil
 }
 
-func newLocalProxy(port int, rewritePath func(string) string) *httputil.ReverseProxy {
+func newLocalProxy(port int, rewritePath func(string) string, token string) *httputil.ReverseProxy {
 	target := &url.URL{Scheme: "http", Host: "127.0.0.1:" + strconv.Itoa(port)}
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -192,7 +196,7 @@ func newLocalProxy(port int, rewritePath func(string) string) *httputil.ReverseP
 			}
 			pr.Out.Host = pr.In.Host // dev servers often check Host (vite allowedHosts)
 			pr.SetXForwarded()
-			stripAuth(pr.Out)
+			stripAuth(pr.Out, token)
 		},
 		FlushInterval: -1, // stream SSE / chunked responses immediately
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -217,7 +221,7 @@ func (s *Server) handlePortProxyPath(w http.ResponseWriter, r *http.Request) {
 			p = "/"
 		}
 		return p
-	}).ServeHTTP(w, r)
+	}, s.cfg.Token).ServeHTTP(w, r)
 }
 
 // X-Sandbox-Port: N  -> 127.0.0.1:N with the path unchanged.
@@ -227,7 +231,7 @@ func (s *Server) handlePortProxyHeader(w http.ResponseWriter, r *http.Request, p
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}
-	newLocalProxy(port, nil).ServeHTTP(w, r)
+	newLocalProxy(port, nil, s.cfg.Token).ServeHTTP(w, r)
 }
 
 func (s *Server) prefixProxy(addr, prefix string, keepPrefix bool) http.Handler {
@@ -244,7 +248,7 @@ func (s *Server) prefixProxy(addr, prefix string, keepPrefix bool) http.Handler 
 				pr.Out.URL.RawPath = ""
 			}
 			pr.SetXForwarded()
-			stripAuth(pr.Out)
+			stripAuth(pr.Out, s.cfg.Token)
 		},
 		FlushInterval: -1,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
