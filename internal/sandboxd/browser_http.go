@@ -52,7 +52,7 @@ func (s *Server) cdpProxy() http.Handler {
 			pr.Out.URL.RawPath = ""
 			pr.Out.Host = s.cfg.CDPAddr
 			pr.Out.Header.Del("Origin")
-			stripAuth(pr.Out)
+			stripAuth(pr.Out, s.cfg.Token)
 			pr.Out = pr.Out.WithContext(context.WithValue(pr.Out.Context(), publicBaseKey{}, publicBase(pr.In)))
 		},
 		ModifyResponse: func(resp *http.Response) error {

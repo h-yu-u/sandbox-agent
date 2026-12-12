@@ -1,0 +1,100 @@
+# Single-host deployment of the full platform:
+#   control plane (:8080)  ->  PostgreSQL, Redis
+#   gateway (:8000)        ->  {id}.$SANDBOX_DOMAIN, {port}-{id}.$SANDBOX_DOMAIN
+#   node (:8081, local)    ->  Docker + gVisor on this host
+#
+#   cp deploy/.env.example deploy/.env && deploy/gen-secrets.sh >> deploy/.env
+#   make image server-image
+#   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+#
+# Everything uses host networking so the node can reach sandboxes published
+# on 127.0.0.1; PostgreSQL, Redis and the node listen on 127.0.0.1 only.
+
+name: sandbox-agent
+
+x-secrets: &secrets
+  INTERNAL_SECRET: ${INTERNAL_SECRET:?run deploy/gen-secrets.sh}
+  TOKEN_SIGNING_KEY: ${TOKEN_SIGNING_KEY:?run deploy/gen-secrets.sh}
+
+services:
+  postgres:
+    image: postgres:17
+    network_mode: host
+    command: ["-c", "listen_addresses=127.0.0.1"]
+    environment:
+      POSTGRES_USER: sandbox
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run deploy/gen-secrets.sh}
+      POSTGRES_DB: sandbox
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "sandbox"]
+      interval: 5s
+    restart: unless-stopped
+
+  redis:
+    image: redis:7
+    network_mode: host
+    command: ["redis-server", "--bind", "127.0.0.1", "--appendonly", "yes"]
+    volumes: [redisdata:/data]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+    restart: unless-stopped
+
+  controlplane:
+    image: ${SERVER_IMAGE:-sandbox-agent/server:dev}
+    network_mode: host
+    entrypoint: ["/usr/local/bin/controlplane"]
+    environment:
+      <<: *secrets
+      ADMIN_API_KEY: ${ADMIN_API_KEY:?run deploy/gen-secrets.sh}
+      DATABASE_URL: postgres://sandbox:${POSTGRES_PASSWORD}@127.0.0.1:5432/sandbox?sslmode=disable
+      REDIS_URL: redis://127.0.0.1:6379/0
+      CONTROLPLANE_ADDR: ${CONTROLPLANE_ADDR:-:8080}
+      SANDBOX_DOMAIN: ${SANDBOX_DOMAIN:-sandbox.localhost:8000}
+      GATEWAY_SCHEME: ${GATEWAY_SCHEME:-http}
+      DEFAULT_IMAGE: ${SANDBOX_IMAGE:-sandbox-agent/sandbox:dev}
+    depends_on:
+      postgres: {condition: service_healthy}
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
+  gateway:
+    image: ${SERVER_IMAGE:-sandbox-agent/server:dev}
+    network_mode: host
+    entrypoint: ["/usr/local/bin/gateway"]
+    environment:
+      <<: *secrets
+      REDIS_URL: redis://127.0.0.1:6379/0
+      GATEWAY_ADDR: ${GATEWAY_ADDR:-:8000}
+      SANDBOX_DOMAIN: ${GATEWAY_DOMAIN:-sandbox.localhost}
+      CONTROLPLANE_URL: http://127.0.0.1:8080
+      TLS_CERT_FILE: ${TLS_CERT_FILE:-}
+      TLS_KEY_FILE: ${TLS_KEY_FILE:-}
+    volumes:
+      - ${TLS_DIR:-./tls}:/tls:ro
+    depends_on:
+      redis: {condition: service_healthy}
+    restart: unless-stopped
+
+  node:
+    image: ${SERVER_IMAGE:-sandbox-agent/server:dev}
+    network_mode: host
+    entrypoint: ["/usr/local/bin/sandbox-manager"]
+    user: root # to use the Docker socket
+    environment:
+      <<: *secrets
+      MANAGER_ADDR: 127.0.0.1:8081
+      CONTROLPLANE_URL: http://127.0.0.1:8080
+      NODE_NAME: ${NODE_NAME:-node1}
+      NODE_CAPACITY: ${NODE_CAPACITY:-20}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-sandbox-agent/sandbox:dev}
+      SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runsc}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on: [controlplane]
+    restart: unless-stopped
+
+volumes:
+  pgdata:
+  redisdata:

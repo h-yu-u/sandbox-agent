@@ -90,3 +90,48 @@ Manager flags (or env): `--image` (`SANDBOX_IMAGE`), `--runtime` (`SANDBOX_RUNTI
 `runsc`), `--allow-runtimes`, `--bind-host`, `--network`, `--memory-mb`, `--cpus`,
 `--idle-timeout`, `--on-idle`, `--public-url`, `--preview-domain` (default `localhost`),
 `--public-previews`.
+
+## controlplane (default :8080)
+
+Org API: `Authorization: Bearer sk_...` (an org API key).
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/v1/me` | Org of the key |
+| POST | `/v1/sandboxes` | `{template, runtime, memory_mb, cpus, idle_timeout_s, on_idle, env, metadata}` (`image` only with `ALLOW_CUSTOM_IMAGES`) → 201 with `access_token`, `access_token_expires_at`, `urls{api,vnc,ide,preview,cdp}`. 429 at the org limit, 503 when no node has room |
+| GET | `/v1/sandboxes` | Live sandboxes of the org |
+| GET | `/v1/sandboxes/{id}` | With a fresh access token and URLs |
+| DELETE | `/v1/sandboxes/{id}` | |
+| POST | `/v1/sandboxes/{id}/pause` · `/resume` · `/keepalive` | |
+| POST | `/v1/sandboxes/{id}/access-token` | `{ttl_s}` (max 7 days) |
+| GET | `/v1/templates` | |
+| GET | `/v1/usage?from=&to=` | RFC 3339; default this month. Sandbox-seconds, vCPU-seconds, GB-seconds, per sandbox |
+| GET | `/v1/audit?sandbox_id=&before=&limit=` | Newest first; includes API calls seen by the gateway |
+
+Admin API: `Authorization: Bearer $ADMIN_API_KEY`.
+
+| Method | Path |
+| --- | --- |
+| POST / GET | `/v1/admin/orgs` (`{name, max_sandboxes, with_api_key}`) |
+| PATCH | `/v1/admin/orgs/{id}` (`{max_sandboxes}`) |
+| POST / GET | `/v1/admin/orgs/{id}/api-keys` |
+| DELETE | `/v1/admin/api-keys/{id}` (revoke) |
+| GET | `/v1/admin/nodes` · POST `/v1/admin/nodes/{name}/drain` (`{draining}`) |
+| PUT / DELETE | `/v1/admin/templates/{name}` (`{image, runtime, memory_mb, cpus, env, description}`) |
+| GET | `/v1/admin/sandboxes?org_id=&node=` · DELETE `/v1/admin/sandboxes/{id}` |
+| GET | `/v1/admin/audit?org_id=` |
+
+Internal (`Authorization: Bearer $INTERNAL_SECRET`): `POST /internal/nodes/heartbeat`,
+`POST /internal/sandboxes/{id}/wake`.
+
+## gateway (default :8000)
+
+| Host | Goes to |
+| --- | --- |
+| `{id}.<domain>` | sandboxd: every path in the sandboxd table above (`/files/…`, `/process/…`, `/pty`, `/browser/…`, `/cdp`, `/vnc/…`, `/ide/…`) |
+| `{port}-{id}.<domain>` | The dev server on that port, path unchanged |
+
+Access token (`sbx1.…`) as `Authorization: Bearer`, `X-Access-Token`, or `?access_token=` (which
+also sets an `sbx_access` cookie for that host). Tokens, cookies and the gateway's own headers are
+removed before traffic reaches user code; an app's own `Authorization` header is passed through.
+A paused sandbox is resumed on the first request. The API host answers CORS with `*`.

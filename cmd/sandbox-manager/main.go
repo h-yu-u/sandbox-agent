@@ -48,11 +48,16 @@ func main() {
 	flag.StringVar(&cfg.Network, "network", env("SANDBOX_NETWORK", ""), "Docker network for sandboxes (default bridge)")
 	mem := flag.Int("memory-mb", envInt("SANDBOX_MEMORY_MB", 4096), "default memory limit (MB)")
 	cpus := flag.Float64("cpus", 2, "default CPU limit")
-	idle := flag.Duration("idle-timeout", 15*time.Minute, "default idle timeout")
+	idle := flag.Duration("idle-timeout", 15*time.Minute, "default idle timeout (standalone mode)")
 	flag.StringVar(&cfg.OnIdle, "on-idle", env("SANDBOX_ON_IDLE", "pause"), "what to do with idle sandboxes: pause or delete")
 	flag.StringVar(&hcfg.PublicURL, "public-url", env("MANAGER_PUBLIC_URL", ""), "external URL of the manager (default: from requests)")
 	flag.StringVar(&hcfg.PreviewDomain, "preview-domain", env("PREVIEW_DOMAIN", "localhost"), "serve {port}-{id}.<domain> previews (empty disables)")
 	flag.BoolVar(&hcfg.PublicPreviews, "public-previews", os.Getenv("PUBLIC_PREVIEWS") == "1", "previews need no token")
+	var hb manager.HeartbeatConfig
+	flag.StringVar(&hb.ControlPlaneURL, "controlplane-url", env("CONTROLPLANE_URL", ""), "run as a node of this control plane (enables heartbeats, disables local idle reaping)")
+	flag.StringVar(&hb.Name, "node-name", env("NODE_NAME", ""), "node name (default: hostname)")
+	flag.StringVar(&hb.AdvertiseURL, "advertise-url", env("NODE_ADVERTISE_URL", ""), "URL the control plane and gateway use to reach this node")
+	flag.IntVar(&hb.Capacity, "capacity", envInt("NODE_CAPACITY", 20), "maximum sandboxes on this node")
 	flag.Parse()
 
 	cfg.MemoryMB = int64(*mem)
@@ -64,6 +69,24 @@ func main() {
 		}
 	}
 	hcfg.APIKey = os.Getenv("MANAGER_API_KEY")
+	if hb.ControlPlaneURL != "" {
+		// As a node, the shared internal secret is both our API key and
+		// what we present to the control plane.
+		hb.Secret = os.Getenv("INTERNAL_SECRET")
+		if hb.Secret == "" {
+			slog.Error("INTERNAL_SECRET is required with --controlplane-url")
+			os.Exit(1)
+		}
+		hcfg.APIKey = hb.Secret
+		hcfg.PreviewDomain = "" // previews go through the gateway
+		cfg.IdleTimeout = -1    // the control plane decides when to pause
+		if hb.Name == "" {
+			hb.Name, _ = os.Hostname()
+		}
+		if hb.AdvertiseURL == "" {
+			hb.AdvertiseURL = "http://" + *addr
+		}
+	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	if hcfg.APIKey == "" {
@@ -89,6 +112,10 @@ func main() {
 	}
 	cancel()
 	go m.RunReaper(ctx)
+	if hb.ControlPlaneURL != "" {
+		go m.RunHeartbeat(ctx, hb)
+		log.Info("running as node", "name", hb.Name, "controlplane", hb.ControlPlaneURL, "advertise", hb.AdvertiseURL)
+	}
 
 	srv := &http.Server{Addr: *addr, Handler: manager.NewServer(m, hcfg), ReadHeaderTimeout: 10 * time.Second}
 	go func() {

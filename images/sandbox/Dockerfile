@@ -9,7 +9,7 @@
 ARG PLAYWRIGHT_VERSION=1.66.0
 
 # ---- sandboxd ----
-FROM golang:1.25 AS sandboxd
+FROM golang:1.26 AS sandboxd
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download

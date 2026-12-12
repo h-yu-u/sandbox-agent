@@ -79,6 +79,8 @@ func (c *Config) setDefaults() {
 	if c.IdleTimeout == 0 {
 		c.IdleTimeout = 15 * time.Minute
 	}
+	// A negative idle timeout disables the node's own reaper (a control
+	// plane decides when to pause).
 	if c.OnIdle == "" {
 		c.OnIdle = "pause"
 	}
@@ -111,6 +113,9 @@ type Sandbox struct {
 
 // CreateRequest are the options for a new sandbox. Zero values use defaults.
 type CreateRequest struct {
+	// ID may be chosen by a control plane; it must be a DNS label of
+	// lowercase letters and digits. Empty: generated.
+	ID          string            `json:"id,omitempty"`
 	Image       string            `json:"image,omitempty"`
 	Runtime     string            `json:"runtime,omitempty"`
 	MemoryMB    int64             `json:"memory_mb,omitempty"`
@@ -219,6 +224,9 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Sandbox, erro
 	if idle <= 0 {
 		idle = m.cfg.IdleTimeout
 	}
+	if idle < 0 {
+		idle = 0 // reaping disabled on this node
+	}
 	onIdle := req.OnIdle
 	if onIdle == "" {
 		onIdle = m.cfg.OnIdle
@@ -227,7 +235,12 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Sandbox, erro
 		return nil, fmt.Errorf("on_idle must be pause or delete")
 	}
 
-	id, token := newID(), randomHex(32)
+	id, token := req.ID, randomHex(32)
+	if id == "" {
+		id = newID()
+	} else if !validID(id) {
+		return nil, fmt.Errorf("invalid sandbox id %q", id)
+	}
 	labels := map[string]string{
 		labelManaged: "true", labelID: id, labelToken: token,
 		labelTimeout: strconv.Itoa(int(idle.Seconds())), labelOnIdle: onIdle,
@@ -410,6 +423,14 @@ func (m *Manager) List(ctx context.Context) ([]*Sandbox, error) {
 // Delete removes the sandbox; the workspace volume too unless keepWorkspace.
 func (m *Manager) Delete(ctx context.Context, id string, keepWorkspace bool) error {
 	sb, err := m.Get(ctx, id)
+	if errors.Is(err, ErrNotFound) && validID(id) && !keepWorkspace {
+		// The container is already gone; still remove its workspace.
+		if verr := m.d.RemoveVolume(ctx, volumeName(id)); verr == nil {
+			m.log.Info("removed workspace of missing sandbox", "id", id)
+			return nil
+		}
+		return err
+	}
 	if err != nil {
 		return err
 	}
@@ -539,7 +560,7 @@ func (m *Manager) Reap(ctx context.Context) {
 		m.mu.Lock()
 		busy := m.inflight[sb.ID] > 0
 		m.mu.Unlock()
-		if busy || now.Sub(sb.LastActive) < time.Duration(sb.IdleTimeout)*time.Second {
+		if busy || sb.IdleTimeout <= 0 || now.Sub(sb.LastActive) < time.Duration(sb.IdleTimeout)*time.Second {
 			continue
 		}
 		m.log.Info("sandbox idle", "id", sb.ID, "idle", now.Sub(sb.LastActive).Round(time.Second), "action", sb.OnIdle)
@@ -556,6 +577,9 @@ func (m *Manager) Reap(ctx context.Context) {
 
 // RunReaper reaps periodically until ctx ends.
 func (m *Manager) RunReaper(ctx context.Context) {
+	if m.cfg.IdleTimeout < 0 {
+		return
+	}
 	t := time.NewTicker(m.cfg.ReapInterval)
 	defer t.Stop()
 	for {

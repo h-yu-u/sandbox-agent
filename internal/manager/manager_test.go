@@ -35,8 +35,12 @@ type fakeContainer struct {
 func newFakeDocker(t *testing.T) (*fakeDocker, *docker.Client) {
 	f := &fakeDocker{containers: map[string]*fakeContainer{}, volumes: map[string]bool{}}
 	f.sandboxd = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth := r.Header.Get("Authorization")
+		if t := r.Header.Get("X-Sandbox-Token"); t != "" {
+			auth = "Bearer " + t
+		}
 		fmt.Fprintf(w, "sandboxd path=%s auth=%s port=%s prefix=%s",
-			r.URL.Path, r.Header.Get("Authorization"), r.Header.Get("X-Sandbox-Port"), r.Header.Get("X-Forwarded-Prefix"))
+			r.URL.Path, auth, r.Header.Get("X-Sandbox-Port"), r.Header.Get("X-Forwarded-Prefix"))
 	}))
 	ts := httptest.NewServer(f)
 	t.Cleanup(func() { ts.Close(); f.sandboxd.Close() })
@@ -216,6 +220,15 @@ func TestManagerLifecycle(t *testing.T) {
 	}
 
 	// Idle reaping pauses; the next proxied request resumes.
+	for i := 0; i < 100; i++ { // proxied handlers finish just after the client
+		m.mu.Lock()
+		n := m.inflight[sb.ID]
+		m.mu.Unlock()
+		if n == 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	m.mu.Lock()
 	m.activity[sb.ID] = time.Now().Add(-2 * time.Hour)
 	m.mu.Unlock()

@@ -2,7 +2,7 @@ IMAGE ?= sandbox-agent/sandbox:dev
 # Extra flags for `docker build`, e.g. --build-arg INSTALL_CODE_SERVER=false
 BUILD_FLAGS ?=
 
-.PHONY: build test vet image run-sandbox run-manager smoke clean
+.PHONY: build test vet image server-image run-sandbox run-manager smoke up down clean
 
 build: ## Build sandboxd and sandbox-manager into ./bin
 	CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...
@@ -16,6 +16,15 @@ vet:
 
 image: ## Build the all-in-one sandbox image
 	docker build $(BUILD_FLAGS) -f images/sandbox/Dockerfile -t $(IMAGE) .
+
+server-image: ## Build the image with controlplane, gateway and sandbox-manager
+	docker build $(BUILD_FLAGS) -f images/server/Dockerfile -t sandbox-agent/server:dev .
+
+up: ## Start the full platform with docker compose (see deploy/)
+	docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
+
+down:
+	docker compose -f deploy/docker-compose.yml --env-file deploy/.env down
 
 run-sandbox: ## Run one sandbox directly (no manager) on 127.0.0.1:49983, token "dev"
 	docker run --rm -it --name sandbox-dev --shm-size=1g -e SANDBOXD_TOKEN=dev \

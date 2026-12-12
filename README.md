@@ -1,24 +1,29 @@
 # sandbox-agent
 
-给 AI agent 用的编码沙箱：agent 可以在里面写代码、跑命令、启动 dev server，并用一个真实的浏览器打开 `localhost` 查看结果；人可以通过 noVNC 实时观看和接管同一个浏览器。
+给 AI agent 用的编码沙箱平台：agent 可以在里面写代码、跑命令、启动 dev server，并用一个真实的浏览器打开 `localhost` 查看结果；人可以通过 noVNC 实时观看和接管同一个浏览器。
 
-当前完成的是设计文档里的**阶段 1：单机自研沙箱**。
+两种用法：
+
+- **单机模式**：只跑 `sandbox-manager`，一个进程管理本机的沙箱，适合开发和自用。
+- **平台模式**：控制面 + 网关 + 多个计算节点，带组织、API Key、配额、预览域名、审计和用量，适合多租户上线。部署见 [docs/deploy.md](docs/deploy.md)。
 
 ```
-             ┌──────────────── sandbox-manager (宿主机) ────────────────┐
-  agent/SDK ─┤ /v1/sandboxes          创建 / 暂停 / 恢复 / 删除         │
-  浏览器    ─┤ /v1/sandboxes/{id}/api/*  → 转发到沙箱内 sandboxd        │
-             │ {port}-{id}.localhost  → 预览 dev server                  │
-             └───────────────┬──────────────────────────────────────────┘
-                             │ Docker API（默认 runtime = runsc / gVisor）
-           ┌─────────────────▼──── 沙箱容器（一个沙箱一个容器）──────────┐
-           │ sandboxd :49983  唯一入口：文件 / 进程 / 终端 / 浏览器 / 端口 │
-           │   ├─ Chromium（Xvfb :99，CDP 127.0.0.1:9222）              │
-           │   ├─ x11vnc + noVNC（127.0.0.1:6080）  → /vnc/              │
-           │   ├─ code-server（127.0.0.1:8443，可选） → /ide/            │
-           │   └─ 用户的 dev server（任意端口）     → /proxy/{port}/     │
-           │ /workspace = 独立 Docker 卷                                 │
-           └─────────────────────────────────────────────────────────────┘
+ SDK / MCP / Web 工作台
+        │ API Key                         │ 短期访问令牌 (sbx1.…)
+        ▼                                 ▼
+ ┌──────────────┐  Redis 路由表   ┌──────────────────────────────┐
+ │ controlplane │ ─────────────▶ │ gateway                      │
+ │ PostgreSQL   │ ◀── 唤醒 ───── │ {id}.域名        → sandboxd   │
+ └──────┬───────┘                │ {port}-{id}.域名 → dev server │
+        │ 调度 / 心跳             └──────────────┬───────────────┘
+        ▼                                        ▼
+ ┌────────────────────── 节点 (sandbox-manager) ─────────────────────┐
+ │ Docker + gVisor：每个沙箱一个容器，/workspace 是独立卷             │
+ │ ┌─ 沙箱 ─────────────────────────────────────────────────────────┐ │
+ │ │ sandboxd :49983 唯一入口：文件 / 进程 / 终端 / 浏览器 / 端口    │ │
+ │ │ Chromium（Xvfb, CDP）· noVNC · code-server · 用户的 dev server │ │
+ │ └────────────────────────────────────────────────────────────────┘ │
+ └────────────────────────────────────────────────────────────────────┘
 ```
 
 ## 组成
@@ -26,10 +31,14 @@
 | 目录 | 内容 |
 | --- | --- |
 | `cmd/sandboxd`, `internal/sandboxd` | 沙箱内守护进程（Go，单个静态二进制） |
-| `cmd/sandbox-manager`, `internal/manager` | 宿主机管理服务：通过 Docker API 管理沙箱、转发 API、预览路由、空闲回收 |
+| `cmd/sandbox-manager`, `internal/manager` | 节点 / 单机管理服务：通过 Docker API 管理沙箱、转发 API、空闲回收、向控制面发心跳 |
+| `cmd/controlplane`, `internal/controlplane` | 控制面：组织、API Key、配额、模板、调度、节点对账、空闲回收、审计、用量（PostgreSQL + Redis） |
+| `cmd/gateway`, `internal/gateway` | 网关：按子域名路由到沙箱和预览，校验访问令牌，暂停时自动唤醒 |
+| `internal/accesstoken`, `internal/routes` | 访问令牌签名、控制面与网关之间的 Redis 约定 |
+| `deploy/` | docker compose 一键部署 |
 | `internal/docker` | 极简 Docker Engine API 客户端（不依赖官方 SDK） |
 | `images/sandbox` | All-in-One 沙箱镜像：Ubuntu 24.04 + Node 24 + Python 3.12 + pnpm/uv + Chromium + Xvfb + noVNC + code-server |
-| `scripts/smoke-test.sh` | 端到端冒烟测试 |
+| `scripts/smoke-test.sh`, `scripts/e2e-platform.sh` | 沙箱冒烟测试、平台端到端测试 |
 | `docs/api.md` | API 参考 |
 
 ## 快速开始
@@ -91,9 +100,17 @@ const page = browser.contexts()[0].pages()[0];
 
 在 gVisor（runsc release-20261207.4）和 runc 下：冒烟测试 15 项全部通过；外部 Playwright 通过 `/cdp` 连接并操作同一个浏览器；终端和 VNC 的 WebSocket 经 manager 转发正常；gVisor 沙箱创建约 2 秒，空闲暂停后首个请求约 50 ms 内自动恢复，dev server 不中断。
 
-## 下一步（阶段 2）
+## 平台模式快速开始
 
-控制面（PostgreSQL + Redis）、独立预览网关和通配符证书、Python/TS SDK、MCP Server、前端工作台页面。详见设计文档。
+```bash
+make image server-image
+cp deploy/.env.example deploy/.env && deploy/gen-secrets.sh >> deploy/.env
+make up                                   # PostgreSQL、Redis、控制面 :8080、网关 :8000、一个节点
+set -a; . deploy/.env; set +a
+scripts/e2e-platform.sh                   # 平台端到端测试
+```
+
+详见 [docs/deploy.md](docs/deploy.md)。
 
 ## 在 TLS 代理后构建
 
