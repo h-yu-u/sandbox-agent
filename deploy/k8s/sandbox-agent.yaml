@@ -74,7 +74,7 @@ spec:
             # - {name: NODE_ADVERTISE_URL, value: "http://sandbox-manager.sandbox-system.svc:8080"}
           ports: [{containerPort: 8080, name: http}]
           readinessProbe: {httpGet: {path: /healthz, port: 8080}}
-          securityContext: {runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
 ---
 apiVersion: v1
 kind: Service
@@ -111,7 +111,7 @@ spec:
               valueFrom: {secretKeyRef: {name: sandbox-agent, key: INTERNAL_SECRET}}
           ports: [{containerPort: 3128, name: proxy}]
           readinessProbe: {httpGet: {path: /healthz, port: 3128}}
-          securityContext: {runAsNonRoot: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
 ---
 apiVersion: v1
 kind: Service
