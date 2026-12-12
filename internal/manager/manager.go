@@ -1,8 +1,8 @@
-// Package manager creates, tracks and reaps sandboxes on one Docker host.
-//
-// It is the phase-1 control plane: state lives in container labels, so the
-// manager can restart without losing sandboxes. Phase 2 replaces it with a
-// multi-node control plane (PostgreSQL + Redis) and a separate gateway.
+// Package manager creates, tracks and reaps the sandboxes of one node,
+// running them on Docker (one host) or Kubernetes. State lives with the
+// workloads (container labels, pod labels), so the manager can restart
+// without losing sandboxes. Standalone it is a small control plane; as a
+// node it reports to internal/controlplane.
 package manager
 
 import (
@@ -12,11 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -116,7 +114,7 @@ type Sandbox struct {
 	// Token authenticates against sandboxd (Bearer, ?token= or cookie).
 	Token string `json:"token,omitempty"`
 
-	containerID string
+	ref string // backend handle (container ID, pod name)
 }
 
 // CreateRequest are the options for a new sandbox. Zero values use defaults.
@@ -137,10 +135,12 @@ type CreateRequest struct {
 // ErrNotFound is returned for unknown sandbox IDs.
 var ErrNotFound = errors.New("sandbox not found")
 
-// Manager owns sandboxes on one Docker host.
+// Manager owns the sandboxes of one node: it validates requests, waits for
+// sandboxd, tracks activity and pauses idle sandboxes. The workloads
+// themselves run on a Backend (Docker or Kubernetes).
 type Manager struct {
 	cfg Config
-	d   *docker.Client
+	b   Backend
 	log *slog.Logger
 
 	mu       sync.Mutex
@@ -149,38 +149,27 @@ type Manager struct {
 	resuming map[string]*sync.Mutex
 }
 
+// New returns a manager for one Docker host.
 func New(cfg Config, d *docker.Client, log *slog.Logger) *Manager {
+	cfg.setDefaults()
+	return NewWithBackend(cfg, &dockerBackend{cfg: cfg, d: d}, log)
+}
+
+// NewWithBackend returns a manager running sandboxes on b.
+func NewWithBackend(cfg Config, b Backend, log *slog.Logger) *Manager {
 	cfg.setDefaults()
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Manager{cfg: cfg, d: d, log: log, activity: map[string]time.Time{},
+	return &Manager{cfg: cfg, b: b, log: log, activity: map[string]time.Time{},
 		inflight: map[string]int{}, resuming: map[string]*sync.Mutex{}}
 }
 
 // Config returns the effective configuration.
 func (m *Manager) Config() Config { return m.cfg }
 
-// Check verifies the daemon is reachable and the runtime exists.
-func (m *Manager) Check(ctx context.Context) error {
-	runtimes, err := m.d.Info(ctx)
-	if err != nil {
-		return fmt.Errorf("docker not reachable: %w", err)
-	}
-	for _, r := range m.cfg.AllowRuntimes {
-		if !slices.Contains(runtimes, r) {
-			return fmt.Errorf("docker runtime %q is not installed (have %v); install gVisor (runsc install) or set --runtime runc for local development", r, runtimes)
-		}
-	}
-	ok, err := m.d.ImageExists(ctx, m.cfg.Image)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return fmt.Errorf("sandbox image %q not found; build it with `make image`", m.cfg.Image)
-	}
-	return nil
-}
+// Check verifies the backend is usable.
+func (m *Manager) Check(ctx context.Context) error { return m.b.Check(ctx) }
 
 func randomHex(n int) string {
 	b := make([]byte, n)
@@ -249,13 +238,6 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Sandbox, erro
 	} else if !validID(id) {
 		return nil, fmt.Errorf("invalid sandbox id %q", id)
 	}
-	labels := map[string]string{
-		labelManaged: "true", labelID: id, labelToken: token,
-		labelTimeout: strconv.Itoa(int(idle.Seconds())), labelOnIdle: onIdle,
-	}
-	for k, v := range req.Metadata {
-		labels[labelMeta+k] = v
-	}
 	env := []string{"SANDBOXD_TOKEN=" + token, "SANDBOX_ID=" + id}
 	for k, v := range req.Env {
 		if strings.HasPrefix(k, "SANDBOXD_") {
@@ -271,58 +253,19 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Sandbox, erro
 			"NO_PROXY="+noProxy, "no_proxy="+noProxy)
 	}
 
-	if err := m.d.CreateVolume(ctx, volumeName(id), map[string]string{labelManaged: "true", labelID: id}); err != nil {
-		return nil, fmt.Errorf("create workspace volume: %w", err)
-	}
-	pids := m.cfg.PidsLimit
-	host := docker.HostConfig{
-		Runtime:      runtime,
-		PortBindings: map[string][]docker.PortBinding{sandboxdPort: {{HostIP: m.cfg.BindHost, HostPort: ""}}},
-		Mounts:       []docker.Mount{{Type: "volume", Source: volumeName(id), Target: "/workspace"}},
-		Memory:       mem << 20,
-		MemorySwap:   mem << 20, // no swap
-		NanoCPUs:     int64(cpus * 1e9),
-		PidsLimit:    &pids,
-		ShmSize:      m.cfg.ShmMB << 20,
-		// The agent may sudo (apt-get install), so supervisord and sudo need
-		// SETUID/SETGID; everything else is dropped. Never --privileged, never
-		// the Docker socket. gVisor is the real boundary.
-		CapDrop:     []string{"ALL"},
-		CapAdd:      []string{"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETUID", "SETGID", "KILL", "NET_BIND_SERVICE", "AUDIT_WRITE"},
-		NetworkMode: m.cfg.Network,
-	}
-	if m.cfg.EgressProxy != "" {
-		host.PortBindings = nil
-	}
-	cid, err := m.d.CreateContainer(ctx, containerName(id), docker.ContainerConfig{
-		Image: image, Env: env, Labels: labels, Hostname: "sandbox",
-		ExposedPorts: map[string]struct{}{sandboxdPort: {}},
-	}, host)
+	sb, err := m.b.Create(ctx, Spec{ID: id, Token: token, Image: image, Runtime: runtime, MemoryMB: mem, CPUs: cpus,
+		Env: env, IdleTimeout: int(idle.Seconds()), OnIdle: onIdle, Metadata: req.Metadata})
 	if err != nil {
-		_ = m.d.RemoveVolume(context.WithoutCancel(ctx), volumeName(id))
-		return nil, fmt.Errorf("create container: %w", err)
-	}
-	cleanup := func() {
-		bg := context.WithoutCancel(ctx)
-		_ = m.d.RemoveContainer(bg, cid, true)
-		_ = m.d.RemoveVolume(bg, volumeName(id))
-	}
-	if err := m.d.StartContainer(ctx, cid); err != nil {
-		cleanup()
-		return nil, fmt.Errorf("start container: %w", err)
-	}
-	m.touch(id)
-	sb, err := m.Get(ctx, id)
-	if err != nil {
-		cleanup()
 		return nil, err
 	}
+	m.touch(id)
+	m.withActivity(sb)
 	if err := m.waitReady(ctx, sb); err != nil {
-		cleanup()
+		_ = m.b.Delete(context.WithoutCancel(ctx), id, false)
 		return nil, err
 	}
 	sb.State = "running"
-	m.log.Info("sandbox created", "id", id, "runtime", runtime, "image", image)
+	m.log.Info("sandbox created", "id", id, "backend", m.b.Name(), "runtime", runtime, "image", image)
 	return sb, nil
 }
 
@@ -331,8 +274,14 @@ func (m *Manager) waitReady(ctx context.Context, sb *Sandbox) error {
 	defer cancel()
 	hc := &http.Client{Timeout: 2 * time.Second}
 	for {
-		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, sb.SandboxdURL+"/health", nil)
-		if resp, err := hc.Do(req); err == nil {
+		if sb.SandboxdURL == "" { // e.g. a pod without an IP yet
+			if cur, err := m.b.Get(ctx, sb.ID); err == nil {
+				sb.SandboxdURL = cur.SandboxdURL
+			}
+		}
+		if sb.SandboxdURL == "" {
+			// wait below
+		} else if resp, err := hc.Get(sb.SandboxdURL + "/health"); err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				return nil
@@ -346,42 +295,7 @@ func (m *Manager) waitReady(ctx context.Context, sb *Sandbox) error {
 	}
 }
 
-func (m *Manager) fromContainer(c *docker.ContainerJSON) *Sandbox {
-	l := c.Config.Labels
-	sb := &Sandbox{
-		ID: l[labelID], Image: c.Config.Image, Runtime: c.HostConfig.Runtime, Token: l[labelToken],
-		OnIdle: l[labelOnIdle], containerID: c.ID,
-	}
-	sb.IdleTimeout, _ = strconv.Atoi(l[labelTimeout])
-	sb.CreatedAt, _ = time.Parse(time.RFC3339Nano, c.Created)
-	for k, v := range l {
-		if strings.HasPrefix(k, labelMeta) {
-			if sb.Metadata == nil {
-				sb.Metadata = map[string]string{}
-			}
-			sb.Metadata[strings.TrimPrefix(k, labelMeta)] = v
-		}
-	}
-	switch {
-	case c.State.Paused:
-		sb.State = "paused"
-	case c.State.Running:
-		sb.State = "running"
-		if c.State.Health != nil && c.State.Health.Status == "starting" {
-			sb.State = "starting"
-		}
-	default:
-		sb.State = "stopped"
-	}
-	if b := c.NetworkSettings.Ports[sandboxdPort]; len(b) > 0 && b[0].HostPort != "" {
-		hostIP := b[0].HostIP
-		if hostIP == "" || hostIP == "0.0.0.0" || hostIP == "::" {
-			hostIP = "127.0.0.1"
-		}
-		sb.SandboxdURL = "http://" + net.JoinHostPort(hostIP, b[0].HostPort)
-	} else if n, ok := c.NetworkSettings.Networks[m.cfg.Network]; ok && n.IPAddress != "" {
-		sb.SandboxdURL = "http://" + net.JoinHostPort(n.IPAddress, strings.TrimSuffix(sandboxdPort, "/tcp"))
-	}
+func (m *Manager) withActivity(sb *Sandbox) {
 	m.mu.Lock()
 	sb.LastActive = m.activity[sb.ID]
 	if sb.LastActive.IsZero() {
@@ -389,7 +303,6 @@ func (m *Manager) fromContainer(c *docker.ContainerJSON) *Sandbox {
 		m.activity[sb.ID] = sb.LastActive
 	}
 	m.mu.Unlock()
-	return sb
 }
 
 // Get returns one sandbox.
@@ -397,17 +310,12 @@ func (m *Manager) Get(ctx context.Context, id string) (*Sandbox, error) {
 	if !validID(id) {
 		return nil, ErrNotFound
 	}
-	c, err := m.d.InspectContainer(ctx, containerName(id))
-	if docker.IsNotFound(err) {
-		return nil, ErrNotFound
-	}
+	sb, err := m.b.Get(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	if c.Config.Labels[labelManaged] != "true" || c.Config.Labels[labelID] != id {
-		return nil, ErrNotFound
-	}
-	return m.fromContainer(c), nil
+	m.withActivity(sb)
+	return sb, nil
 }
 
 func validID(id string) bool {
@@ -424,43 +332,25 @@ func validID(id string) bool {
 
 // List returns all sandboxes, newest first.
 func (m *Manager) List(ctx context.Context) ([]*Sandbox, error) {
-	cs, err := m.d.ListContainers(ctx, map[string]string{labelManaged: "true"})
+	out, err := m.b.List(ctx)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]*Sandbox, 0, len(cs))
-	for _, c := range cs {
-		sb, err := m.Get(ctx, c.Labels[labelID])
-		if err != nil {
-			continue // removed meanwhile
-		}
-		out = append(out, sb)
+	for _, sb := range out {
+		m.withActivity(sb)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt.After(out[j].CreatedAt) })
 	return out, nil
 }
 
-// Delete removes the sandbox; the workspace volume too unless keepWorkspace.
+// Delete removes the sandbox; the workspace too unless keepWorkspace. The
+// workspace of a sandbox whose workload is already gone is still removed.
 func (m *Manager) Delete(ctx context.Context, id string, keepWorkspace bool) error {
-	sb, err := m.Get(ctx, id)
-	if errors.Is(err, ErrNotFound) && validID(id) && !keepWorkspace {
-		// The container is already gone; still remove its workspace.
-		if verr := m.d.RemoveVolume(ctx, volumeName(id)); verr == nil {
-			m.log.Info("removed workspace of missing sandbox", "id", id)
-			return nil
-		}
-		return err
+	if !validID(id) {
+		return ErrNotFound
 	}
-	if err != nil {
+	if err := m.b.Delete(ctx, id, keepWorkspace); err != nil {
 		return err
-	}
-	if err := m.d.RemoveContainer(ctx, sb.containerID, true); err != nil && !docker.IsNotFound(err) {
-		return err
-	}
-	if !keepWorkspace {
-		if err := m.d.RemoveVolume(ctx, volumeName(id)); err != nil && !docker.IsNotFound(err) {
-			m.log.Warn("remove workspace volume", "id", id, "err", err)
-		}
 	}
 	m.mu.Lock()
 	delete(m.activity, id)
@@ -477,7 +367,7 @@ func (m *Manager) Pause(ctx context.Context, id string) (*Sandbox, error) {
 		return nil, err
 	}
 	if sb.State == "running" || sb.State == "starting" {
-		if err := m.d.PauseContainer(ctx, sb.containerID); err != nil {
+		if err := m.b.Pause(ctx, id); err != nil {
 			return nil, err
 		}
 		m.log.Info("sandbox paused", "id", id)
@@ -502,13 +392,8 @@ func (m *Manager) Resume(ctx context.Context, id string) (*Sandbox, error) {
 		return nil, err
 	}
 	switch sb.State {
-	case "paused":
-		if err := m.d.UnpauseContainer(ctx, sb.containerID); err != nil {
-			return nil, err
-		}
-		m.log.Info("sandbox resumed", "id", id)
-	case "stopped":
-		if err := m.d.StartContainer(ctx, sb.containerID); err != nil {
+	case "paused", "stopped":
+		if err := m.b.Resume(ctx, id); err != nil {
 			return nil, err
 		}
 		if sb, err = m.Get(ctx, id); err != nil {
@@ -517,7 +402,7 @@ func (m *Manager) Resume(ctx context.Context, id string) (*Sandbox, error) {
 		if err := m.waitReady(ctx, sb); err != nil {
 			return nil, err
 		}
-		m.log.Info("sandbox restarted", "id", id)
+		m.log.Info("sandbox resumed", "id", id, "was", "stopped or paused")
 	}
 	m.touch(id)
 	return m.Get(ctx, id)

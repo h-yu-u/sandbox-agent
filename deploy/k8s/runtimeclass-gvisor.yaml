@@ -1,0 +1,13 @@
+# gVisor for sandbox pods. Nodes need runsc and the containerd shim
+# (https://gvisor.dev/docs/user_guide/containerd/quick_start/); GKE Sandbox
+# provides this as the "gvisor" class already. Label the nodes and keep
+# sandboxes off the others:
+#   kubectl label node <node> sandbox-agent/gvisor=true
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+scheduling:
+  nodeSelector:
+    sandbox-agent/gvisor: "true"
