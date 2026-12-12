@@ -95,9 +95,20 @@ func TestDirectMode(t *testing.T) {
 		t.Fatalf("run_command: %v %s", isErr, out)
 	}
 
-	out, _ = call(t, cs, "start_process", map[string]any{"command": "for i in 1 2 3; do echo tick$i; sleep 0.1; done; sleep 30", "name": "ticker", "wait_s": 0.6})
-	if !strings.Contains(out, "tick3") {
+	out, _ = call(t, cs, "start_process", map[string]any{"command": "for i in 1 2 3; do echo tick$i; sleep 0.1; done; sleep 30", "name": "ticker", "wait_s": 0.3})
+	if !strings.Contains(out, "running") {
 		t.Fatalf("start_process: %s", out)
+	}
+	// Output arrives over time (a login shell can be slow to start on CI).
+	for deadline := time.Now().Add(10 * time.Second); ; {
+		out, _ = call(t, cs, "process_logs", map[string]any{"id": "ticker"})
+		if strings.Contains(out, "tick3") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("process_logs never showed tick3: %s", out)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	if out, _ := call(t, cs, "list_processes", nil); !strings.Contains(out, "ticker") {
 		t.Fatal(out)
