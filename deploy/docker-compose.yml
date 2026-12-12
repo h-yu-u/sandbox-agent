@@ -7,8 +7,13 @@
 #   make image server-image
 #   docker compose -f deploy/docker-compose.yml --env-file deploy/.env up -d
 #
-# Everything uses host networking so the node can reach sandboxes published
-# on 127.0.0.1; PostgreSQL, Redis and the node listen on 127.0.0.1 only.
+# The servers use host networking; PostgreSQL, Redis and the node listen on
+# 127.0.0.1 only. Sandboxes sit on the internal network "sandbox-egress",
+# which has no route out: their only way to the internet is the egress
+# proxy, which applies each org's allowlist and injects credentials. Run
+# deploy/host-firewall.sh once per host so sandboxes cannot reach host
+# services through the bridge either. Set SANDBOX_EGRESS_PROXY= and
+# SANDBOX_NETWORK= (empty) to turn egress control off.
 
 name: sandbox-agent
 
@@ -90,10 +95,38 @@ services:
       NODE_CAPACITY: ${NODE_CAPACITY:-20}
       SANDBOX_IMAGE: ${SANDBOX_IMAGE:-sandbox-agent/sandbox:dev}
       SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runsc}
+      SANDBOX_NETWORK: ${SANDBOX_NETWORK-sandbox-egress}
+      # An address, not a name: gVisor sandboxes cannot use Docker's DNS.
+      SANDBOX_EGRESS_PROXY: ${SANDBOX_EGRESS_PROXY-http://${EGRESS_IP:-10.250.0.2}:3128}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-    depends_on: [controlplane]
+    depends_on: [controlplane, egress]
     restart: unless-stopped
+
+  egress:
+    image: ${SERVER_IMAGE:-sandbox-agent/server:dev}
+    entrypoint: ["/usr/local/bin/egress-proxy"]
+    environment:
+      INTERNAL_SECRET: ${INTERNAL_SECRET}
+      CONTROLPLANE_URL: http://host.docker.internal:${CONTROLPLANE_PORT:-8080}
+      EGRESS_ALLOW_NETS: ${EGRESS_ALLOW_NETS:-} # private CIDRs sandboxes may reach (normally none)
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    networks:
+      sandboxes: {ipv4_address: "${EGRESS_IP:-10.250.0.2}"}
+      outside: {}
+    restart: unless-stopped
+
+networks:
+  sandboxes:
+    name: sandbox-egress
+    internal: true
+    driver_opts:
+      # Fixed name so deploy/host-firewall.sh can stop sandboxes from
+      # reaching services on the host itself.
+      com.docker.network.bridge.name: sbx-egress0
+    ipam:
+      config: [{subnet: "${SANDBOX_SUBNET:-10.250.0.0/16}"}]
+  outside: {}
 
 volumes:
   pgdata:

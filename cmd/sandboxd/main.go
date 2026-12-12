@@ -64,10 +64,15 @@ func main() {
 	}
 
 	srv := sandboxd.New(cfg, log)
-	httpSrv := &http.Server{Addr: cfg.Addr, Handler: srv, ReadHeaderTimeout: 10 * time.Second}
-
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	// With egress control, Chromium uses this credential-free forwarder
+	// (see start-chromium.sh); CLI tools use HTTPS_PROXY directly.
+	if lp := sandboxd.NewLocalProxy(env("HTTPS_PROXY", os.Getenv("https_proxy"))); lp != nil {
+		go lp.ListenAndServe(ctx, env("SANDBOXD_LOCAL_PROXY_ADDR", "127.0.0.1:3129"), log)
+	}
+	httpSrv := &http.Server{Addr: cfg.Addr, Handler: srv, ReadHeaderTimeout: 10 * time.Second}
+
 	go func() {
 		<-ctx.Done()
 		log.Info("shutting down")

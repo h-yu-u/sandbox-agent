@@ -58,6 +58,7 @@ func main() {
 	flag.StringVar(&hb.Name, "node-name", env("NODE_NAME", ""), "node name (default: hostname)")
 	flag.StringVar(&hb.AdvertiseURL, "advertise-url", env("NODE_ADVERTISE_URL", ""), "URL the control plane and gateway use to reach this node")
 	flag.IntVar(&hb.Capacity, "capacity", envInt("NODE_CAPACITY", 20), "maximum sandboxes on this node")
+	flag.StringVar(&cfg.EgressProxy, "egress-proxy", env("SANDBOX_EGRESS_PROXY", ""), "egress proxy URL as sandboxes see it, e.g. http://egress:3128 (requires --network to be an internal Docker network)")
 	flag.Parse()
 
 	cfg.MemoryMB = int64(*mem)
@@ -89,6 +90,13 @@ func main() {
 	}
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	if cfg.EgressProxy != "" {
+		cfg.EgressSecret = []byte(env("EGRESS_SECRET", os.Getenv("INTERNAL_SECRET")))
+		if len(cfg.EgressSecret) < 16 || cfg.Network == "" {
+			log.Error("--egress-proxy needs --network (an internal Docker network) and EGRESS_SECRET or INTERNAL_SECRET")
+			os.Exit(1)
+		}
+	}
 	if hcfg.APIKey == "" {
 		log.Warn("MANAGER_API_KEY is empty: the manager API is unauthenticated (local development only)")
 	}

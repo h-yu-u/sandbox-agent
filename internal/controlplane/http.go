@@ -42,6 +42,10 @@ func NewServer(svc *Service) *Server {
 	m.HandleFunc("GET /v1/templates", s.org(s.handleTemplates))
 	m.HandleFunc("GET /v1/usage", s.org(s.handleUsage))
 	m.HandleFunc("GET /v1/audit", s.org(s.handleAudit))
+	m.HandleFunc("GET /v1/egress", s.org(s.handleGetEgress))
+	m.HandleFunc("GET /v1/credentials", s.org(s.handleListCredentials))
+	m.HandleFunc("PUT /v1/credentials/{name}", s.org(s.handlePutCredential))
+	m.HandleFunc("DELETE /v1/credentials/{name}", s.org(s.handleDeleteCredential))
 
 	// Admin API ("Bearer $ADMIN_API_KEY").
 	m.HandleFunc("POST /v1/admin/orgs", s.admin(s.handleCreateOrg))
@@ -61,6 +65,8 @@ func NewServer(svc *Service) *Server {
 	// Internal API for nodes and gateways ("Bearer $INTERNAL_SECRET").
 	m.HandleFunc("POST /internal/nodes/heartbeat", s.internal(s.handleHeartbeat))
 	m.HandleFunc("POST /internal/sandboxes/{id}/wake", s.internal(s.handleWake))
+	m.HandleFunc("GET /internal/sandboxes/{id}/egress", s.internal(s.handleInternalEgress))
+	m.HandleFunc("POST /internal/audit", s.internal(s.handleInternalAudit))
 	return s
 }
 
@@ -378,18 +384,39 @@ func (s *Server) handleListOrgs(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUpdateOrg(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		MaxSandboxes int `json:"max_sandboxes"`
+		MaxSandboxes *int `json:"max_sandboxes"`
+		// EgressAllow: a list replaces the org's allowlist; [] blocks all
+		// egress; null (or absent) leaves it unchanged. Use
+		// "reset_egress": true to go back to the platform default.
+		EgressAllow []string `json:"egress_allow"`
+		ResetEgress bool     `json:"reset_egress"`
 	}
 	if !decode(w, r, &req) {
 		return
 	}
-	if req.MaxSandboxes <= 0 {
-		writeError(w, 400, errors.New("max_sandboxes must be positive"))
-		return
+	if req.MaxSandboxes != nil {
+		if *req.MaxSandboxes <= 0 {
+			writeError(w, 400, errors.New("max_sandboxes must be positive"))
+			return
+		}
+		if err := s.svc.store.UpdateOrgLimit(r.Context(), r.PathValue("id"), *req.MaxSandboxes); err != nil {
+			s.fail(w, err)
+			return
+		}
 	}
-	if err := s.svc.store.UpdateOrgLimit(r.Context(), r.PathValue("id"), req.MaxSandboxes); err != nil {
-		s.fail(w, err)
-		return
+	if req.EgressAllow != nil || req.ResetEgress {
+		var allow []string
+		if !req.ResetEgress {
+			var err error
+			if allow, err = normalizeAllow(req.EgressAllow); err != nil {
+				s.fail(w, err)
+				return
+			}
+		}
+		if err := s.svc.store.SetOrgEgress(r.Context(), r.PathValue("id"), allow); err != nil {
+			s.fail(w, err)
+			return
+		}
 	}
 	o, err := s.svc.store.GetOrg(r.Context(), r.PathValue("id"))
 	if err != nil {

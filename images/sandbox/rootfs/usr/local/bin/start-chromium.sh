@@ -7,7 +7,13 @@ for _ in $(seq 1 50); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 0.2; done
 PROFILE="${HOME}/.config/chromium-sandbox"
 mkdir -p "$PROFILE"
 rm -f "$PROFILE"/Singleton* # stale locks after a restart
-exec /opt/chromium/chrome \
+# With egress control (HTTPS_PROXY set), go through sandboxd's local
+# forwarder, which adds the proxy credentials Chromium cannot take itself.
+PROXY_FLAGS=()
+if [ -n "${HTTPS_PROXY:-${https_proxy:-}}" ]; then
+  PROXY_FLAGS=(--proxy-server=http://127.0.0.1:3129)
+fi
+exec /opt/chromium/chrome "${PROXY_FLAGS[@]}" \
   --no-sandbox --test-type --no-first-run --no-default-browser-check \
   --remote-debugging-address=127.0.0.1 --remote-debugging-port=9222 \
   --remote-allow-origins='*' \

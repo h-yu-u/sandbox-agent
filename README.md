@@ -35,6 +35,7 @@
 | `cmd/controlplane`, `internal/controlplane` | 控制面：组织、API Key、配额、模板、调度、节点对账、空闲回收、审计、用量（PostgreSQL + Redis） |
 | `cmd/gateway`, `internal/gateway` | 网关：按子域名路由到沙箱和预览，校验访问令牌，暂停时自动唤醒 |
 | `internal/accesstoken`, `internal/routes` | 访问令牌签名、控制面与网关之间的 Redis 约定 |
+| `cmd/egress-proxy`, `internal/egress` | 出网代理：按组织白名单放行、拦截内网和元数据地址、限速、凭据注入，见 [docs/security.md](docs/security.md) |
 | `internal/web` | Web 工作台：沙箱列表、文件树、编辑器、终端（xterm.js）、桌面（noVNC）、端口预览 |
 | `pkg/sandbox` | Go 客户端 |
 | `cmd/sandbox-mcp` | MCP Server（stdio / Streamable HTTP），见 [docs/mcp.md](docs/mcp.md) |
@@ -109,10 +110,12 @@ const page = browser.contexts()[0].pages()[0];
 ```bash
 make image server-image
 cp deploy/.env.example deploy/.env && deploy/gen-secrets.sh >> deploy/.env
-make up                                   # PostgreSQL、Redis、控制面 :8080、网关 :8000、一个节点
+make up                                   # PostgreSQL、Redis、控制面 :8080、网关 :8000、出网代理、一个节点
+sudo deploy/host-firewall.sh              # 禁止沙箱访问宿主机上的服务
 set -a; . deploy/.env; set +a
 scripts/e2e-platform.sh                   # 平台端到端测试
 scripts/e2e-sdk.sh                        # MCP、TypeScript、Python SDK 端到端测试
+scripts/e2e-egress.sh                     # 出网白名单与凭据注入端到端测试
 ```
 
 浏览器打开 `http://sandbox.localhost:8000/`，用 API Key 登录 Web 工作台。

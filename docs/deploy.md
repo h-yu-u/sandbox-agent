@@ -7,6 +7,7 @@
 | controlplane | 对外 API（组织、API Key、沙箱、模板、用量、审计），调度到节点，空闲回收 | 8080 |
 | gateway | `<域名>` 本身转发到控制面（Web 工作台和 `/v1` API，不暴露 `/internal`）；`{id}.<域名>` 进入沙箱，`{port}-{id}.<域名>` 进入预览；校验访问令牌；暂停的沙箱有流量时自动唤醒 | 8000 |
 | sandbox-manager（节点模式） | 在本机用 Docker + gVisor 跑沙箱，向控制面发心跳 | 8081（只监听内网） |
+| egress-proxy | 沙箱访问外网的唯一出口：按组织白名单放行、拦截内网和元数据地址、限速、注入凭据。见 [security.md](security.md) | 3128（只在沙箱网络里） |
 | PostgreSQL、Redis | 元数据；路由表、活跃时间、审计流 | 5432、6379 |
 
 ## 单机部署（docker compose）
@@ -18,6 +19,7 @@ make image server-image
 cp deploy/.env.example deploy/.env
 deploy/gen-secrets.sh >> deploy/.env      # 生成 ADMIN_API_KEY 等密钥
 make up
+sudo deploy/host-firewall.sh             # 禁止沙箱访问宿主机上的服务（每次开机后执行一次）
 ```
 
 创建组织和 API Key：
@@ -71,3 +73,4 @@ INTERNAL_SECRET=... sandbox-manager --addr 10.0.0.12:8081 \
 - `ADMIN_API_KEY`、`INTERNAL_SECRET`、`TOKEN_SIGNING_KEY` 不要复用；轮换 `TOKEN_SIGNING_KEY` 会让已发出的访问令牌全部失效。
 - API Key 在数据库里只存 SHA-256 哈希。
 - 默认只能用模板创建沙箱；`ALLOW_CUSTOM_IMAGES=1` 才允许调用方指定任意镜像。
+- 沙箱的网络出口、凭据注入和宿主机防火墙见 [security.md](security.md)。

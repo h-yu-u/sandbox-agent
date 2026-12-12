@@ -37,9 +37,15 @@ type Config struct {
 	OnIdle            string
 	TokenTTL          time.Duration
 	ReapInterval      time.Duration
+	// DefaultEgressAllow applies to orgs without their own allowlist
+	// (only enforced on nodes that run the egress proxy). Default ["*"].
+	DefaultEgressAllow []string
 }
 
 func (c *Config) setDefaults() {
+	if c.DefaultEgressAllow == nil {
+		c.DefaultEgressAllow = []string{"*"}
+	}
 	if c.GatewayScheme == "" {
 		c.GatewayScheme = "http"
 	}
@@ -121,6 +127,8 @@ type CreateRequest struct {
 	OnIdle      string            `json:"on_idle,omitempty"`
 	Env         map[string]string `json:"env,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
+	// EgressAllow narrows the org's egress allowlist for this sandbox.
+	EgressAllow []string `json:"egress_allow,omitempty"`
 }
 
 // Actor identifies who performs an action (for the audit log).
@@ -223,6 +231,21 @@ func (s *Service) Create(ctx context.Context, a Actor, req CreateRequest) (Sandb
 		env[k] = v
 	}
 
+	var egressAllow []string
+	if req.EgressAllow != nil {
+		var err error
+		if egressAllow, err = normalizeAllow(req.EgressAllow); err != nil {
+			return SandboxRecord{}, err
+		}
+		orgAllow, err := s.store.OrgEgress(ctx, a.OrgID)
+		if err != nil {
+			return SandboxRecord{}, err
+		}
+		if err := checkNarrowing(egressAllow, s.effectiveAllow(nil, orgAllow)); err != nil {
+			return SandboxRecord{}, err
+		}
+	}
+
 	node, err := s.pickNode(ctx, runtime)
 	if err != nil {
 		return SandboxRecord{}, err
@@ -235,6 +258,11 @@ func (s *Service) Create(ctx context.Context, a Actor, req CreateRequest) (Sandb
 		return sb, &apiErr{http.StatusTooManyRequests, err.Error()}
 	} else if err != nil {
 		return sb, err
+	}
+	if egressAllow != nil {
+		if err := s.store.SetSandboxEgress(ctx, sb.ID, egressAllow); err != nil {
+			return sb, err
+		}
 	}
 	_ = s.routes.Put(ctx, routes.Route{SandboxID: sb.ID, OrgID: sb.OrgID, NodeURL: node.URL, State: "creating"})
 
@@ -537,14 +565,33 @@ func (s *Service) RunAuditConsumer(ctx context.Context) {
 			for _, m := range st.Messages {
 				var e routes.AuditEvent
 				if raw, ok := m.Values["e"].(string); ok && json.Unmarshal([]byte(raw), &e) == nil {
-					_ = s.store.AddAudit(ctx, AuditEvent{At: time.Unix(e.At, 0), OrgID: e.OrgID, Actor: "gateway",
-						Action: "sandbox.api", SandboxID: e.SandboxID,
-						Detail: map[string]any{"method": e.Method, "path": e.Path, "status": e.Status, "ip": e.RemoteIP}})
+					s.recordAudit(ctx, e)
 				}
 				r.XAck(ctx, routes.AuditStream, group, m.ID)
 			}
 		}
 	}
+}
+
+// recordAudit stores an event from the gateway (API calls) or the egress
+// proxy (denials, credential use).
+func (s *Service) recordAudit(ctx context.Context, e routes.AuditEvent) {
+	if e.Action == "" {
+		_ = s.store.AddAudit(ctx, AuditEvent{At: time.Unix(e.At, 0), OrgID: e.OrgID, Actor: "gateway",
+			Action: "sandbox.api", SandboxID: e.SandboxID,
+			Detail: map[string]any{"method": e.Method, "path": e.Path, "status": e.Status, "ip": e.RemoteIP}})
+		return
+	}
+	if e.OrgID == "" {
+		if sb, err := s.store.GetSandbox(ctx, "", e.SandboxID); err == nil {
+			e.OrgID = sb.OrgID
+		}
+	}
+	if e.At == 0 {
+		e.At = time.Now().Unix()
+	}
+	_ = s.store.AddAudit(ctx, AuditEvent{At: time.Unix(e.At, 0), OrgID: e.OrgID, Actor: firstNonEmpty(e.Actor, "system"),
+		Action: e.Action, SandboxID: e.SandboxID, Detail: map[string]any{"host": e.Host, "detail": e.Detail}})
 }
 
 // ---- helpers ----

@@ -94,6 +94,11 @@ type AuditEvent struct {
 	Status    int    `json:"status"`
 	RemoteIP  string `json:"remote_ip"`
 	At        int64  `json:"at"`
+	// Set by other writers (the egress proxy); empty means a gateway API call.
+	Action string `json:"action,omitempty"`
+	Actor  string `json:"actor,omitempty"`
+	Host   string `json:"host,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 // Audit appends an event to the audit stream (capped).
