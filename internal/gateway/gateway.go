@@ -25,6 +25,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/h-yu-u/sandbox-agent/internal/accesstoken"
 	"github.com/h-yu-u/sandbox-agent/internal/routes"
 )
@@ -50,10 +52,14 @@ type Gateway struct {
 
 	app http.Handler // the bare domain: control plane API and workbench
 
-	mu      sync.Mutex
-	touched map[string]time.Time
-	waking  map[string]*sync.Mutex
+	mu        sync.Mutex
+	touched   map[string]time.Time // last Touch sent per sandbox (entries expire)
+	lastSweep time.Time
+	waking    singleflight.Group // one wake call per sandbox per gateway at a time
 }
+
+// touchEvery is how often a sandbox's activity is written to Redis at most.
+const touchEvery = 5 * time.Second
 
 func New(cfg Config, rt *routes.Store, log *slog.Logger) *Gateway {
 	if log == nil {
@@ -64,7 +70,7 @@ func New(cfg Config, rt *routes.Store, log *slog.Logger) *Gateway {
 		cfg.Domain = h
 	}
 	g := &Gateway{cfg: cfg, routes: rt, log: log, hc: &http.Client{Timeout: 2 * time.Minute},
-		touched: map[string]time.Time{}, waking: map[string]*sync.Mutex{}}
+		touched: map[string]time.Time{}}
 	g.app = g.appProxy()
 	return g
 }
@@ -260,49 +266,64 @@ func (g *Gateway) route(ctx context.Context, id string) (routes.Route, error) {
 	default:
 		return rt, fmt.Errorf("sandbox is %s", rt.State)
 	}
-	// One wake call per sandbox per gateway at a time.
-	g.mu.Lock()
-	lk, ok := g.waking[id]
-	if !ok {
-		lk = &sync.Mutex{}
-		g.waking[id] = lk
-	}
-	g.mu.Unlock()
-	lk.Lock()
-	defer lk.Unlock()
-	if rt, err = g.routes.Get(ctx, id); err != nil || rt.State == "running" {
+	// One wake call per sandbox per gateway at a time; the others wait for
+	// it. The call outlives the request that started it.
+	v, err, _ := g.waking.Do(id, func() (any, error) {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
+		defer cancel()
+		if rt, err := g.routes.Get(ctx, id); err != nil || rt.State == "running" {
+			return rt, err
+		}
+		g.log.Info("waking sandbox", "id", id)
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, g.cfg.ControlPlaneURL+"/internal/sandboxes/"+id+"/wake", nil)
+		req.Header.Set("Authorization", "Bearer "+g.cfg.InternalSecret)
+		resp, err := g.hc.Do(req)
+		if err != nil {
+			return routes.Route{}, fmt.Errorf("wake: %w", err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return routes.Route{}, fmt.Errorf("wake: control plane answered %s", resp.Status)
+		}
+		return g.routes.Get(ctx, id)
+	})
+	if err != nil {
 		return rt, err
 	}
-	g.log.Info("waking sandbox", "id", id)
-	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, g.cfg.ControlPlaneURL+"/internal/sandboxes/"+id+"/wake", nil)
-	req.Header.Set("Authorization", "Bearer "+g.cfg.InternalSecret)
-	resp, err := g.hc.Do(req)
-	if err != nil {
-		return rt, fmt.Errorf("wake: %w", err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return rt, fmt.Errorf("wake: control plane answered %s", resp.Status)
-	}
-	return g.routes.Get(ctx, id)
+	return v.(routes.Route), nil
 }
 
 // touch records activity at most every 5 seconds per sandbox.
 func (g *Gateway) touch(id string) {
-	g.mu.Lock()
-	last := g.touched[id]
-	now := time.Now()
-	if now.Sub(last) < 5*time.Second {
-		g.mu.Unlock()
+	if !g.shouldTouch(id, time.Now()) {
 		return
 	}
-	g.touched[id] = now
-	g.mu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = g.routes.Touch(ctx, id)
 	}()
+}
+
+// shouldTouch rate-limits touch per sandbox.
+func (g *Gateway) shouldTouch(id string, now time.Time) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if now.Sub(g.touched[id]) < touchEvery {
+		return false
+	}
+	g.touched[id] = now
+	// An entry older than touchEvery acts like no entry, so drop those now
+	// and then: the map stays the size of the recently active sandboxes.
+	if now.Sub(g.lastSweep) > time.Minute {
+		for k, t := range g.touched {
+			if now.Sub(t) >= touchEvery {
+				delete(g.touched, k)
+			}
+		}
+		g.lastSweep = now
+	}
+	return true
 }
 
 // keepTouching keeps a sandbox awake while a terminal, VNC session or log

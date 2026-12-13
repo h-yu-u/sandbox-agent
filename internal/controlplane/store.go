@@ -74,7 +74,7 @@ func (s *Store) migrate(ctx context.Context) error {
 		sql, _ := migrationsFS.ReadFile(n)
 		err := pgx.BeginFunc(ctx, s.db, func(tx pgx.Tx) error {
 			// Serialize concurrent starters.
-			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(4242)`); err != nil {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1)`, lockMigrations); err != nil {
 				return err
 			}
 			var again bool
@@ -358,8 +358,35 @@ func scanSandbox(r pgx.CollectableRow) (SandboxRecord, error) {
 	return sb, err
 }
 
+// Advisory lock keys (pg_advisory_lock namespace of this app).
+const (
+	lockMigrations = 4242
+	lockReaper     = 4243
+)
+
+// TryLock takes a session-level advisory lock if nobody holds it. The lock
+// lives as long as the returned release is not called (or the connection
+// dies, which frees it for another control plane replica).
+func (s *Store) TryLock(ctx context.Context, key int64) (release func(), ok bool, err error) {
+	conn, err := s.db.Acquire(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&ok); err != nil || !ok {
+		conn.Release()
+		return nil, false, err
+	}
+	return func() {
+		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock($1)`, key)
+		conn.Release()
+	}, true, nil
+}
+
 // ErrQuota is returned when an org is at its sandbox limit.
 var ErrQuota = errors.New("sandbox limit reached for this organization")
+
+// ErrNodeFull is returned when the chosen node filled up before the insert.
+var ErrNodeFull = errors.New("node is at capacity")
 
 // InsertSandbox reserves a sandbox row in state "creating", enforcing the
 // org's limit atomically.
@@ -375,6 +402,20 @@ func (s *Store) InsertSandbox(ctx context.Context, sb SandboxRecord) error {
 		}
 		if live >= max {
 			return ErrQuota
+		}
+		if sb.Node != "" {
+			// Lock the node row so concurrent creates can't overfill it.
+			var capacity, load int
+			if err := tx.QueryRow(ctx, `SELECT capacity FROM nodes WHERE name=$1 FOR UPDATE`, sb.Node).Scan(&capacity); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, `SELECT count(*) FROM sandboxes WHERE node=$1 AND deleted_at IS NULL
+				AND state IN ('creating','running','paused')`, sb.Node).Scan(&load); err != nil {
+				return err
+			}
+			if load >= capacity {
+				return ErrNodeFull
+			}
 		}
 		_, err := tx.Exec(ctx, `INSERT INTO sandboxes(id,org_id,node,template,image,runtime,memory_mb,cpus,state,idle_timeout_s,on_idle,metadata)
 			VALUES ($1,$2,NULLIF($3,''),$4,$5,$6,$7,$8,'creating',$9,$10,$11)`,

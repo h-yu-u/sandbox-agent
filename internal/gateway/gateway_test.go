@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -83,5 +84,24 @@ func TestAppHostProxiesControlPlane(t *testing.T) {
 		} else if got != want {
 			t.Errorf("%s: got %q, want %q", path, got, want)
 		}
+	}
+}
+
+func TestTouchedMapIsPruned(t *testing.T) {
+	g := New(Config{Domain: "sandbox.test"}, nil, nil)
+	t0 := time.Now()
+	for i := range 1000 {
+		if !g.shouldTouch(fmt.Sprintf("sb%d", i), t0) {
+			t.Fatal("first touch must go through")
+		}
+	}
+	if g.shouldTouch("sb1", t0.Add(time.Second)) {
+		t.Fatal("touch within 5s must be skipped")
+	}
+	if !g.shouldTouch("live", t0.Add(2*time.Minute)) {
+		t.Fatal("touch after the interval must go through")
+	}
+	if n := len(g.touched); n != 1 {
+		t.Fatalf("stale entries kept: %d", n)
 	}
 }

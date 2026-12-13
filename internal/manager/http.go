@@ -148,6 +148,10 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	sb, err := s.m.Create(r.Context(), req)
+	if errors.Is(err, ErrNodeFull) {
+		writeError(w, http.StatusServiceUnavailable, err)
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return

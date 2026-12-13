@@ -2,11 +2,6 @@ package controlplane
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/rand"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
@@ -90,6 +85,24 @@ func (s *Store) DeleteCredential(ctx context.Context, orgID, name string) error 
 	return err
 }
 
+// ResealCredential swaps the ciphertext if nobody changed it meanwhile.
+func (s *Store) ResealCredential(ctx context.Context, orgID, name string, old, sealed []byte) error {
+	_, err := s.db.Exec(ctx, `UPDATE credentials SET sealed=$4 WHERE org_id=$1 AND name=$2 AND sealed=$3`, orgID, name, old, sealed)
+	return err
+}
+
+// allSealedCredentials lists every org's credentials (for key rotation).
+func (s *Store) allSealedCredentials(ctx context.Context) ([]sealedCred, error) {
+	rows, err := s.db.Query(ctx, `SELECT org_id, name, sealed FROM credentials`)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(r pgx.CollectableRow) (sealedCred, error) {
+		var c sealedCred
+		return c, r.Scan(&c.org, &c.name, &c.sealed)
+	})
+}
+
 func (s *Store) sealedCredentials(ctx context.Context, orgID string) ([]sealedCred, error) {
 	rows, err := s.db.Query(ctx, `SELECT name, upstream, sealed FROM credentials WHERE org_id=$1`, orgID)
 	if err != nil {
@@ -102,38 +115,8 @@ func (s *Store) sealedCredentials(ctx context.Context, orgID string) ([]sealedCr
 }
 
 type sealedCred struct {
-	name, upstream string
+	org, name, upstream string
 	sealed         []byte
-}
-
-// ---- sealing ----
-
-func (s *Service) aead() cipher.AEAD {
-	k := sha256.Sum256(append([]byte("credentials:"), s.cfg.SigningKey...))
-	b, _ := aes.NewCipher(k[:])
-	g, _ := cipher.NewGCM(b)
-	return g
-}
-
-func (s *Service) seal(orgID, name string, headers map[string]string) []byte {
-	plain, _ := json.Marshal(headers)
-	g := s.aead()
-	nonce := make([]byte, g.NonceSize())
-	_, _ = rand.Read(nonce)
-	return g.Seal(nonce, nonce, plain, []byte(orgID+"/"+name))
-}
-
-func (s *Service) open(orgID, name string, sealed []byte) (map[string]string, error) {
-	g := s.aead()
-	if len(sealed) < g.NonceSize() {
-		return nil, errors.New("credential: corrupt")
-	}
-	plain, err := g.Open(nil, sealed[:g.NonceSize()], sealed[g.NonceSize():], []byte(orgID+"/"+name))
-	if err != nil {
-		return nil, errors.New("credential: cannot decrypt (signing key changed?)")
-	}
-	var h map[string]string
-	return h, json.Unmarshal(plain, &h)
 }
 
 // ---- policy ----
@@ -157,25 +140,52 @@ func normalizeAllow(list []string) ([]string, error) {
 	return out, nil
 }
 
-// effectiveAllow resolves sandbox -> org -> platform default.
+// effectiveAllow resolves sandbox -> org -> platform default. A sandbox's own
+// list is always cut down to what its org allows now, so tightening an org's
+// list also tightens the sandboxes that were created under the old one.
 func (s *Service) effectiveAllow(sandbox, org []string) []string {
-	switch {
-	case sandbox != nil:
-		return sandbox
-	case org != nil:
-		return org
+	parent := org
+	if parent == nil {
+		parent = s.cfg.DefaultEgressAllow
 	}
-	return s.cfg.DefaultEgressAllow
+	if sandbox == nil {
+		return parent
+	}
+	out := []string{}
+	for _, h := range sandbox {
+		if covers(parent, h) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// covers reports whether every host matched by pattern h is allowed by allow.
+// h is a host, "*.domain" or "*".
+func covers(allow []string, h string) bool {
+	if slices.Contains(allow, "*") || slices.Contains(allow, h) {
+		return true
+	}
+	if h == "*" {
+		return false
+	}
+	if strings.HasPrefix(h, "*.") {
+		// *.api.github.com is inside *.github.com (but not inside api.github.com).
+		for _, pat := range allow {
+			if strings.HasPrefix(pat, "*.") && strings.HasSuffix(h[1:], pat[1:]) {
+				return true
+			}
+		}
+		return false
+	}
+	p := egress.Policy{Allow: allow}
+	return p.Allows(h)
 }
 
 // checkNarrowing makes sure a sandbox's list only uses what its org allows.
 func checkNarrowing(want, orgAllow []string) error {
-	p := egress.Policy{Allow: orgAllow}
 	for _, h := range want {
-		if slices.Contains(orgAllow, h) || slices.Contains(orgAllow, "*") {
-			continue
-		}
-		if strings.HasPrefix(h, "*.") || h == "*" || !p.Allows(h) {
+		if !covers(orgAllow, h) {
 			return badRequest("egress_allow: %q is not allowed for this organization", h)
 		}
 	}
@@ -198,10 +208,15 @@ func (s *Service) EgressPolicy(ctx context.Context, id string) (*egress.Policy, 
 		return nil, err
 	}
 	for _, c := range creds {
-		h, err := s.open(orgID, c.name, c.sealed)
+		h, stale, err := s.open(orgID, c.name, c.sealed)
 		if err != nil {
 			s.log.Warn("credential", "org", orgID, "name", c.name, "err", err)
 			continue
+		}
+		if stale { // sealed with an older key: move it to the current one
+			if err := s.store.ResealCredential(ctx, orgID, c.name, c.sealed, s.seal(orgID, c.name, h)); err != nil {
+				s.log.Warn("credential reseal", "org", orgID, "name", c.name, "err", err)
+			}
 		}
 		pol.Credentials = append(pol.Credentials, egress.Credential{Name: c.name, Upstream: c.upstream, Headers: h})
 	}

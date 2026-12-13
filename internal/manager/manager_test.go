@@ -1,7 +1,9 @@
 package manager
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -272,5 +274,95 @@ func TestPreviewHost(t *testing.T) {
 		if (want[2] == "y") != ok || port != want[0] || id != want[1] {
 			t.Errorf("%s: got %q %q %v", host, port, id, ok)
 		}
+	}
+}
+
+// memBackend keeps sandboxes in memory; sandboxd is a test server.
+type memBackend struct {
+	mu  sync.Mutex
+	url string
+	sbs map[string]*Sandbox
+}
+
+func (b *memBackend) Name() string                    { return "mem" }
+func (b *memBackend) Check(ctx context.Context) error { return nil }
+func (b *memBackend) Create(ctx context.Context, sp Spec) (*Sandbox, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	sb := &Sandbox{ID: sp.ID, SandboxdURL: b.url, State: "running"}
+	b.sbs[sp.ID] = sb
+	return sb, nil
+}
+func (b *memBackend) Get(ctx context.Context, id string) (*Sandbox, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if sb, ok := b.sbs[id]; ok {
+		return sb, nil
+	}
+	return nil, ErrNotFound
+}
+func (b *memBackend) List(ctx context.Context) ([]*Sandbox, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var out []*Sandbox
+	for _, sb := range b.sbs {
+		out = append(out, sb)
+	}
+	return out, nil
+}
+func (b *memBackend) Delete(ctx context.Context, id string, keep bool) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.sbs, id)
+	return nil
+}
+func (b *memBackend) Pause(ctx context.Context, id string) error  { return nil }
+func (b *memBackend) Resume(ctx context.Context, id string) error { return nil }
+
+func TestMaxSandboxesConcurrent(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	defer ts.Close()
+	b := &memBackend{url: ts.URL, sbs: map[string]*Sandbox{}}
+	m := NewWithBackend(Config{MaxSandboxes: 3, AllowRuntimes: []string{"runc"}, Runtime: "runc"}, b, nil)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	ok, full := 0, 0
+	for range 20 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, err := m.Create(context.Background(), CreateRequest{})
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				ok++
+			case errors.Is(err, ErrNodeFull):
+				full++
+			default:
+				t.Error(err)
+			}
+		}()
+	}
+	wg.Wait()
+	if ok > 3 || ok == 0 || ok+full != 20 {
+		t.Fatalf("created %d, refused %d", ok, full)
+	}
+	// Delete frees a slot and drops the per-sandbox bookkeeping.
+	sbs, _ := m.List(context.Background())
+	m.mu.Lock()
+	m.resuming[sbs[0].ID] = &sync.Mutex{}
+	m.mu.Unlock()
+	if err := m.Delete(context.Background(), sbs[0].ID, false); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, left := m.resuming[sbs[0].ID]
+	m.mu.Unlock()
+	if left {
+		t.Fatal("resuming entry left after delete")
+	}
+	if _, err := m.Create(context.Background(), CreateRequest{}); err != nil {
+		t.Fatal(err)
 	}
 }
