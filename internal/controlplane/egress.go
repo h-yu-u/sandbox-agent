@@ -116,7 +116,7 @@ func (s *Store) sealedCredentials(ctx context.Context, orgID string) ([]sealedCr
 
 type sealedCred struct {
 	org, name, upstream string
-	sealed         []byte
+	sealed              []byte
 }
 
 // ---- policy ----
