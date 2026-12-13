@@ -1,8 +1,9 @@
 IMAGE ?= sandbox-agent/sandbox:dev
+HARNESS_IMAGE ?= sandbox-agent/sandbox-harness:dev
 # Extra flags for `docker build`, e.g. --build-arg INSTALL_CODE_SERVER=false
 BUILD_FLAGS ?=
 
-.PHONY: build test vet image server-image run-sandbox run-manager smoke up down sdk e2e-sdk clean
+.PHONY: build test vet image harness-image server-image run-sandbox run-manager smoke up down sdk e2e-sdk clean
 
 build: ## Build sandboxd and sandbox-manager into ./bin
 	CGO_ENABLED=0 go build -trimpath -o bin/ ./cmd/...
@@ -16,6 +17,9 @@ vet:
 
 image: ## Build the all-in-one sandbox image
 	docker build $(BUILD_FLAGS) -f images/sandbox/Dockerfile -t $(IMAGE) .
+
+harness-image: ## Build the derived sandbox image with Claude Code, Codex and OpenCode
+	docker build $(BUILD_FLAGS) --build-arg BASE_IMAGE=$(IMAGE) -f images/sandbox-harness/Dockerfile -t $(HARNESS_IMAGE) .
 
 server-image: ## Build the image with controlplane, gateway and sandbox-manager
 	docker build $(BUILD_FLAGS) -f images/server/Dockerfile -t sandbox-agent/server:dev .

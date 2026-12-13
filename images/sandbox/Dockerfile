@@ -7,9 +7,15 @@
 #   docker build -f images/sandbox/Dockerfile -t sandbox-agent/sandbox:dev .
 
 ARG PLAYWRIGHT_VERSION=1.66.0
+ARG GOLANG_IMAGE=golang:1.26
+ARG PLAYWRIGHT_IMAGE=mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble
+ARG UBUNTU_IMAGE=ubuntu:24.04
+# Browser source: "image" (Playwright image) or "zip" (direct zip via CHROMIUM_ZIP_URL).
+ARG BROWSER_SOURCE=image
 
 # ---- sandboxd ----
-FROM golang:1.26 AS sandboxd
+FROM ${GOLANG_IMAGE} AS sandboxd
+ARG GOPROXY=https://proxy.golang.org,direct
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -18,18 +24,47 @@ COPY internal ./internal
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/sandboxd ./cmd/sandboxd
 
 # ---- Chromium (Playwright's build: pinned, headful, has CDP) ----
-FROM mcr.microsoft.com/playwright:v${PLAYWRIGHT_VERSION}-noble AS browser
+FROM ${PLAYWRIGHT_IMAGE} AS browser-image
 RUN mkdir -p /out && cp -a /ms-playwright/chromium-*/chrome-linux64 /out/chromium
 
+FROM ${UBUNTU_IMAGE} AS browser-zip
+ARG CHROMIUM_ZIP_URL=
+ARG APT_MIRROR=
+ENV DEBIAN_FRONTEND=noninteractive
+COPY images/sandbox/build-net.sh /usr/local/lib/build-net.sh
+RUN --mount=type=secret,id=build_ca,required=false,mode=0444 \
+    if [ -z "$CHROMIUM_ZIP_URL" ]; then echo "CHROMIUM_ZIP_URL is required when BROWSER_SOURCE=zip" >&2; exit 1; fi && \
+    if [ -n "$APT_MIRROR" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+      sed -i -E "s#https?://(archive|security|ports)\\.ubuntu\\.com#${APT_MIRROR%/}#g" /etc/apt/sources.list.d/ubuntu.sources; \
+    fi && \
+    . /usr/local/lib/build-net.sh && \
+    apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip && \
+    curl -fsSL -o /tmp/chromium.zip "$CHROMIUM_ZIP_URL" && \
+    mkdir -p /out /tmp/chromium && unzip -q /tmp/chromium.zip -d /tmp/chromium && \
+    chrome=$(find /tmp/chromium -maxdepth 3 -type f -name chrome | head -n 1) && \
+    test -n "$chrome" && mv "$(dirname "$chrome")" /out/chromium && \
+    rm -rf /tmp/chromium /tmp/chromium.zip /var/lib/apt/lists/* && \
+    build_net_cleanup
+
+FROM browser-${BROWSER_SOURCE} AS browser
+
 # ---- runtime ----
-FROM ubuntu:24.04
+FROM ${UBUNTU_IMAGE}
 
 ARG NODE_MAJOR=24
 ARG PNPM_VERSION=12.29.0
 ARG UV_VERSION=0.13.15
 ARG INSTALL_CODE_SERVER=true
 ARG CODE_SERVER_VERSION=4.150.0
-ARG TARGETARCH=amd64
+# No default: keeping BuildKit's automatic platform arg means an arm64 host
+# downloads the arm64 Node/code-server builds instead of mixing in x64 ones.
+ARG TARGETARCH
+# Optional mirror overrides; defaults stay on official upstream sources.
+ARG APT_MIRROR=
+ARG NODE_MIRROR=https://nodejs.org/dist
+ARG NPM_REGISTRY=
+ARG PIP_INDEX_URL
+ARG CODE_SERVER_MIRROR=https://github.com/coder/code-server/releases/download
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
@@ -42,6 +77,9 @@ ENV DEBIAN_FRONTEND=noninteractive \
 COPY images/sandbox/build-net.sh /usr/local/lib/build-net.sh
 
 RUN --mount=type=secret,id=build_ca,required=false,mode=0444 \
+    if [ -n "$APT_MIRROR" ] && [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then \
+      sed -i -E "s#https?://(archive|security|ports)\\.ubuntu\\.com#${APT_MIRROR%/}#g" /etc/apt/sources.list.d/ubuntu.sources; \
+    fi && \
     . /usr/local/lib/build-net.sh && \
     apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -57,24 +95,24 @@ RUN --mount=type=secret,id=build_ca,required=false,mode=0444 \
     build_net_cleanup && \
     rm -rf /var/lib/apt/lists/*
 
-# Node.js LTS from nodejs.org (verified against SHASUMS256), pnpm, uv.
+# Node.js LTS (verified against SHASUMS256), pnpm, uv.
 RUN --mount=type=secret,id=build_ca,required=false,mode=0444 \
     . /usr/local/lib/build-net.sh && \
-    arch=$([ "$TARGETARCH" = "arm64" ] && echo arm64 || echo x64) && \
-    base="https://nodejs.org/dist/latest-v${NODE_MAJOR}.x" && \
+    arch=$([ "${TARGETARCH:-amd64}" = "arm64" ] && echo arm64 || echo x64) && \
+    base="${NODE_MIRROR%/}/latest-v${NODE_MAJOR}.x" && \
     file=$(curl -fsSL "$base/SHASUMS256.txt" | awk -v a="linux-$arch.tar.xz" '$2 ~ a"$" {print $2}') && \
-    curl -fsSLO "$base/$file" && \
+    curl -fsSL -o "$file" "$base/$file" && \
     curl -fsSL "$base/SHASUMS256.txt" | grep " $file\$" | sha256sum -c - && \
     tar -xJf "$file" -C /usr/local --strip-components=1 --no-same-owner && rm "$file" && \
-    npm install -g "pnpm@${PNPM_VERSION}" && npm cache clean --force && \
-    pip install --no-cache-dir --break-system-packages "uv==${UV_VERSION}" && \
+    npm install -g ${NPM_REGISTRY:+--registry="$NPM_REGISTRY"} "pnpm@${PNPM_VERSION}" && npm cache clean --force && \
+    pip install --no-cache-dir --break-system-packages ${PIP_INDEX_URL:+-i "$PIP_INDEX_URL"} "uv==${UV_VERSION}" && \
     build_net_cleanup
 
 # Optional web IDE.
 RUN --mount=type=secret,id=build_ca,required=false,mode=0444 \
     if [ "$INSTALL_CODE_SERVER" = "true" ]; then \
       . /usr/local/lib/build-net.sh && \
-      curl -fsSL -o /tmp/cs.deb "https://github.com/coder/code-server/releases/download/v${CODE_SERVER_VERSION}/code-server_${CODE_SERVER_VERSION}_${TARGETARCH}.deb" && \
+      curl -fsSL -o /tmp/cs.deb "${CODE_SERVER_MIRROR%/}/v${CODE_SERVER_VERSION}/code-server_${CODE_SERVER_VERSION}_${TARGETARCH:-amd64}.deb" && \
       dpkg -i /tmp/cs.deb && rm /tmp/cs.deb && build_net_cleanup ; \
     fi
 

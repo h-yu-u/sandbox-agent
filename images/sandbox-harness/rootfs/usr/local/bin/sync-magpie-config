@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""Sync Claude Code, Codex, and OpenCode configs in the sandbox to a Magpie gateway."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+
+def normalize_base_url(url: str) -> str:
+    url = url.strip().rstrip("/")
+    if url.endswith("/v1"):
+        url = url[:-3]
+    return url
+
+
+def pick_default_model(
+    models: list[dict[str, Any]],
+    override: str,
+    preferred_prefixes: tuple[str, ...],
+    required_endpoint: str | None,
+    fallback: str,
+) -> str:
+    if override:
+        return override
+    ids = [m["id"] for m in models if isinstance(m.get("id"), str)]
+    for prefix in preferred_prefixes:
+        for mid in ids:
+            if mid.startswith(prefix):
+                return mid
+    if required_endpoint:
+        for m in models:
+            mid = m.get("id")
+            eps = m.get("native_endpoints") or []
+            if isinstance(mid, str) and required_endpoint in eps:
+                return mid
+    return ids[0] if ids else fallback
+
+
+def build_claude_settings(
+    existing: dict[str, Any],
+    base_url: str,
+    api_key: str,
+    model: str,
+) -> dict[str, Any]:
+    out = dict(existing)
+    env = dict(out.get("env") or {})
+    env["ANTHROPIC_BASE_URL"] = base_url
+    env["ANTHROPIC_AUTH_TOKEN"] = api_key
+    env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    out["env"] = env
+    if model:
+        out["model"] = model
+    return out
+
+
+def build_claude_state(existing: dict[str, Any]) -> dict[str, Any]:
+    out = dict(existing)
+    out["hasCompletedOnboarding"] = True
+    return out
+
+
+def build_codex_toml(base_url: str, model: str) -> str:
+    escaped_url = f"{base_url}/v1".replace('"', '\\"')
+    escaped_model = model.replace('"', '\\"')
+    lines = [
+        "# Managed by sync-magpie-config; re-run `sync-magpie-config` to refresh.",
+        'model_provider = "magpie"',
+        f'model = "{escaped_model}"',
+        'approval_policy = "never"',
+        'sandbox_mode = "danger-full-access"',
+        "",
+        "[model_providers.magpie]",
+        'name = "Magpie"',
+        f'base_url = "{escaped_url}"',
+        'env_key = "MAGPIE_API_KEY"',
+        'wire_api = "responses"',
+        "",
+        '[projects."/workspace"]',
+        'trust_level = "trusted"',
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def build_opencode_config(
+    models: list[dict[str, Any]],
+    base_url: str,
+    api_key: str,
+    default_model: str,
+) -> dict[str, Any]:
+    model_map: dict[str, Any] = {}
+    for m in models:
+        mid = m.get("id")
+        if not isinstance(mid, str) or not mid:
+            continue
+        entry: dict[str, Any] = {
+            "name": m.get("magpie_label") or m.get("display_name") or mid,
+        }
+        ctx = m.get("context_length") or m.get("context_window") or m.get("max_input_tokens")
+        out_tok = m.get("max_output_tokens")
+        if isinstance(ctx, int) or isinstance(out_tok, int):
+            entry["limit"] = {
+                "context": ctx if isinstance(ctx, int) else 128000,
+                "output": out_tok if isinstance(out_tok, int) else 16384,
+            }
+        modalities = m.get("modalities")
+        if isinstance(modalities, dict):
+            entry["modalities"] = modalities
+        model_map[mid] = entry
+
+    if default_model and default_model not in model_map:
+        model_map[default_model] = {"name": default_model}
+
+    return {
+        "model": f"magpie/{default_model}",
+        "provider": {
+            "magpie": {
+                "name": "magpie",
+                "npm": "@ai-sdk/openai-compatible",
+                "options": {
+                    "apiKey": api_key,
+                    "baseURL": f"{base_url}/v1",
+                    "setCacheKey": True,
+                },
+                "models": model_map,
+            }
+        },
+    }
+
+
+def fetch_models(base_url: str, api_key: str, timeout: float) -> list[dict[str, Any]]:
+    req = urllib.request.Request(
+        f"{base_url}/v1/models",
+        headers={"Authorization": f"Bearer {api_key}"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        payload = json.loads(resp.read().decode("utf-8"))
+    data = payload.get("data")
+    return data if isinstance(data, list) else []
+
+
+def read_json_if_exists(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def write_text_atomic(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    tmp.replace(path)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Configure Claude Code, Codex, and OpenCode to use a Magpie gateway."
+    )
+    parser.add_argument("--url", default=os.environ.get("MAGPIE_URL", "http://host.docker.internal:3425"))
+    parser.add_argument("--api-key", default=os.environ.get("MAGPIE_API_KEY", "magpie"))
+    parser.add_argument("--claude", default=os.environ.get("HARNESS_CLAUDE_MODEL", ""))
+    parser.add_argument("--codex", default=os.environ.get("HARNESS_CODEX_MODEL", ""))
+    parser.add_argument("--opencode", default=os.environ.get("HARNESS_OPENCODE_MODEL", ""))
+    parser.add_argument("--timeout", type=float, default=5.0)
+    parser.add_argument("--list", action="store_true", help="List available models from Magpie and exit")
+    args = parser.parse_args()
+
+    base_url = normalize_base_url(args.url)
+    models: list[dict[str, Any]] = []
+    fetch_err: str | None = None
+    try:
+        models = fetch_models(base_url, args.api_key, args.timeout)
+    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+        fetch_err = str(exc)
+
+    if args.list:
+        if fetch_err:
+            print(f"error: failed to fetch {base_url}/v1/models: {fetch_err}", file=sys.stderr)
+            return 1
+        for m in models:
+            mid = m.get("id", "")
+            eps = ",".join(m.get("native_endpoints") or [])
+            print(f"{mid}\t{eps}" if eps else mid)
+        return 0
+
+    claude_model = pick_default_model(
+        models,
+        args.claude,
+        ("claude/claude-sonnet", "claude/claude-opus", "claude/", "deepseek/"),
+        "/v1/messages",
+        "deepseek/deepseek-flash",
+    )
+    codex_model = pick_default_model(
+        models,
+        args.codex,
+        ("codex/gpt-", "codex/", "deepseek/"),
+        "/v1/responses",
+        "deepseek/deepseek-flash",
+    )
+    opencode_model = pick_default_model(
+        models,
+        args.opencode,
+        ("deepseek/deepseek-flash", "deepseek/", "claude/"),
+        "/v1/chat/completions",
+        "deepseek/deepseek-flash",
+    )
+
+    home = Path(os.environ.get("HOME", "/home/agent"))
+
+    claude_settings_path = home / ".claude" / "settings.json"
+    claude_settings = build_claude_settings(
+        read_json_if_exists(claude_settings_path), base_url, args.api_key, claude_model
+    )
+    write_text_atomic(claude_settings_path, json.dumps(claude_settings, indent=2, ensure_ascii=False) + "\n")
+
+    claude_state_path = home / ".claude.json"
+    claude_state = build_claude_state(read_json_if_exists(claude_state_path))
+    write_text_atomic(claude_state_path, json.dumps(claude_state, indent=2, ensure_ascii=False) + "\n")
+
+    codex_config_path = home / ".codex" / "config.toml"
+    write_text_atomic(codex_config_path, build_codex_toml(base_url, codex_model))
+
+    opencode_config_path = home / ".config" / "opencode" / "opencode.json"
+    opencode_config = build_opencode_config(models, base_url, args.api_key, opencode_model)
+    write_text_atomic(opencode_config_path, json.dumps(opencode_config, indent=2, ensure_ascii=False) + "\n")
+
+    if fetch_err:
+        print(
+            f"sync-magpie-config: wrote fallback configs for {base_url} "
+            f"(gateway unreachable: {fetch_err})",
+            file=sys.stderr,
+        )
+    else:
+        print(
+            f"sync-magpie-config: synced {len(models)} models from {base_url} "
+            f"(claude={claude_model}, codex={codex_model}, opencode=magpie/{opencode_model})"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

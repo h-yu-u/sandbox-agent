@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""Lightweight CLI for in-sandbox coding harnesses to control the sandbox's
+headful Chromium (the same browser visible in noVNC) via local sandboxd."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+DEFAULT_API = "http://127.0.0.1:49983"
+DEFAULT_TOKEN_FILE = "/run/sandbox/token"
+
+
+def read_token(token_file: str) -> str:
+    env_tok = os.environ.get("QA_BROWSER_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    p = Path(token_file)
+    if p.is_file():
+        return p.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def api_request(
+    base_url: str,
+    token: str,
+    method: str,
+    path: str,
+    payload: dict[str, Any] | None = None,
+    timeout: float = 60.0,
+) -> tuple[bytes, str]:
+    url = base_url.rstrip("/") + path
+    headers: dict[str, str] = {}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    data: bytes | None = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(), resp.headers.get("Content-Type", "")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code}: {body.strip()}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"request failed: {exc}") from exc
+
+
+def build_target(args: argparse.Namespace) -> dict[str, Any]:
+    target: dict[str, Any] = {}
+    if getattr(args, "ref", None):
+        target["ref"] = args.ref
+    if getattr(args, "selector", None):
+        target["selector"] = args.selector
+    xy = getattr(args, "xy", None)
+    if xy:
+        parts = xy.split(",")
+        if len(parts) != 2:
+            raise ValueError("--xy must be in x,y format (e.g. 320,240)")
+        target["x"] = float(parts[0].strip())
+        target["y"] = float(parts[1].strip())
+    return target
+
+
+def print_json_or_text(raw: bytes, content_type: str) -> None:
+    text = raw.decode("utf-8", errors="replace")
+    if "application/json" in content_type:
+        try:
+            print(json.dumps(json.loads(text), indent=2, ensure_ascii=False))
+            return
+        except json.JSONDecodeError:
+            pass
+    print(text, end="" if text.endswith("\n") else "\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="qa-browser",
+        description="Control the sandbox Chromium browser (shared live with noVNC).",
+    )
+    parser.add_argument("--api", default=os.environ.get("QA_BROWSER_API", DEFAULT_API))
+    parser.add_argument("--token-file", default=os.environ.get("SANDBOXD_TOKEN_FILE", DEFAULT_TOKEN_FILE))
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_goto = sub.add_parser("goto", help="Open a URL in Chromium")
+    p_goto.add_argument("url")
+    p_goto.add_argument("--timeout-ms", type=int, default=30000)
+
+    p_snap = sub.add_parser("snapshot", help="Get accessibility tree with [ref=eN] markers")
+    p_snap.add_argument("--max-lines", type=int, default=1500)
+
+    p_click = sub.add_parser("click", help="Click element by --ref, --selector, or --xy")
+    p_click.add_argument("--ref")
+    p_click.add_argument("--selector")
+    p_click.add_argument("--xy")
+    p_click.add_argument("--button", default="left")
+    p_click.add_argument("--clicks", type=int, default=1)
+
+    p_type = sub.add_parser("type", help="Type text into target (or focused) element")
+    p_type.add_argument("--ref")
+    p_type.add_argument("--selector")
+    p_type.add_argument("--xy")
+    p_type.add_argument("--text", required=True)
+    p_type.add_argument("--clear", action="store_true")
+    p_type.add_argument("--submit", action="store_true")
+
+    p_press = sub.add_parser("press", help="Press one or more keys (e.g. Enter, Tab, Control+a)")
+    p_press.add_argument("keys", nargs="+")
+
+    p_scroll = sub.add_parser("scroll", help="Scroll page or target element")
+    p_scroll.add_argument("--ref")
+    p_scroll.add_argument("--selector")
+    p_scroll.add_argument("--xy")
+    p_scroll.add_argument("--dx", type=int, default=0)
+    p_scroll.add_argument("--dy", type=int, default=600)
+
+    p_eval = sub.add_parser("eval", help="Evaluate JavaScript in the page")
+    p_eval.add_argument("expression")
+
+    p_shot = sub.add_parser("screenshot", help="Save a screenshot PNG/JPEG to disk")
+    p_shot.add_argument("output", help="Output file path (e.g. /workspace/artifacts/step-1.png)")
+    p_shot.add_argument("--full-page", action="store_true")
+    p_shot.add_argument("--format", choices=("png", "jpeg"), default="png")
+
+    sub.add_parser("ports", help="List listening TCP ports inside the sandbox")
+    sub.add_parser("cdp", help="Print CDP endpoint info")
+
+    args = parser.parse_args()
+    token = read_token(args.token_file)
+
+    try:
+        if args.cmd == "goto":
+            raw, ct = api_request(
+                args.api, token, "POST", "/browser/goto",
+                {"url": args.url, "timeout_ms": args.timeout_ms},
+                timeout=max(30.0, args.timeout_ms / 1000.0 + 10.0),
+            )
+            print_json_or_text(raw, ct)
+        elif args.cmd == "snapshot":
+            q = urllib.parse.urlencode({"format": "text", "max_lines": args.max_lines})
+            raw, ct = api_request(args.api, token, "GET", f"/browser/snapshot?{q}")
+            print_json_or_text(raw, ct)
+        elif args.cmd == "click":
+            body = build_target(args)
+            body["button"] = args.button
+            body["clicks"] = args.clicks
+            raw, ct = api_request(args.api, token, "POST", "/browser/click", body)
+            print_json_or_text(raw, ct)
+        elif args.cmd == "type":
+            body = build_target(args)
+            body["text"] = args.text
+            if args.clear:
+                body["clear"] = True
+            if args.submit:
+                body["submit"] = True
+            raw, ct = api_request(args.api, token, "POST", "/browser/type", body)
+            print_json_or_text(raw, ct)
+        elif args.cmd == "press":
+            raw, ct = api_request(args.api, token, "POST", "/browser/press", {"keys": args.keys})
+            print_json_or_text(raw, ct)
+        elif args.cmd == "scroll":
+            body = build_target(args)
+            body["dx"] = args.dx
+            body["dy"] = args.dy
+            raw, ct = api_request(args.api, token, "POST", "/browser/scroll", body)
+            print_json_or_text(raw, ct)
+        elif args.cmd == "eval":
+            raw, ct = api_request(args.api, token, "POST", "/browser/eval", {"expression": args.expression})
+            print_json_or_text(raw, ct)
+        elif args.cmd == "screenshot":
+            q_params: dict[str, str] = {"format": args.format}
+            if args.full_page:
+                q_params["full_page"] = "1"
+            q = urllib.parse.urlencode(q_params)
+            raw, _ = api_request(args.api, token, "GET", f"/browser/screenshot?{q}")
+            out_path = Path(args.output)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(raw)
+            print(json.dumps({"saved": str(out_path), "bytes": len(raw)}))
+        elif args.cmd == "ports":
+            raw, ct = api_request(args.api, token, "GET", "/ports")
+            print_json_or_text(raw, ct)
+        elif args.cmd == "cdp":
+            raw, ct = api_request(args.api, token, "GET", "/browser/cdp")
+            print_json_or_text(raw, ct)
+    except Exception as exc:
+        print(f"qa-browser error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
