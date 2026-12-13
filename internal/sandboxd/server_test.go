@@ -22,6 +22,9 @@ const testToken = "secret-token"
 func newTestServer(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
 	ws := t.TempDir()
+	if real, err := filepath.EvalSymlinks(ws); err == nil {
+		ws = real
+	}
 	srv := New(Config{Token: testToken, Workspace: ws, CDPAddr: "127.0.0.1:1", VNCAddr: "127.0.0.1:1"}, nil)
 	ts := httptest.NewServer(srv)
 	t.Cleanup(func() { ts.Close(); srv.Close() })

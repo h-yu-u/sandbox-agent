@@ -134,3 +134,41 @@ scripts/e2e-egress.sh                     # 出网白名单与凭据注入端到
 ```bash
 make image BUILD_FLAGS="--network host --build-arg HTTPS_PROXY=$HTTPS_PROXY --secret id=build_ca,src=/path/to/ca.crt"
 ```
+
+## 使用国内镜像源构建
+
+两个 Dockerfile 默认仍使用官方源；本地可通过 `BUILD_FLAGS` 传入可选镜像参数加速（`APT_MIRROR` 建议使用 `http://`，因为初始 `ubuntu:24.04` 镜像尚未安装 `ca-certificates`）：
+
+```bash
+make image BUILD_FLAGS="\
+  --build-arg GOPROXY=https://goproxy.cn,direct \
+  --build-arg APT_MIRROR=http://mirrors.tuna.tsinghua.edu.cn \
+  --build-arg NODE_MIRROR=https://npmmirror.com/mirrors/node \
+  --build-arg NPM_REGISTRY=https://registry.npmmirror.com \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple \
+  --build-arg BROWSER_SOURCE=zip \
+  --build-arg CHROMIUM_ZIP_URL=https://registry.npmmirror.com/-/binary/playwright/builds/chromium/1243/chromium-linux-arm64.zip"
+
+make server-image BUILD_FLAGS="--build-arg GOPROXY=https://goproxy.cn,direct"
+```
+
+说明：
+- 上面示例中的 `CHROMIUM_ZIP_URL` 适用于 `arm64`（Apple Silicon / Linux ARM64），传 `BROWSER_SOURCE=zip` 时会完全跳过 `mcr.microsoft.com` 镜像拉取；`amd64` 可换为 `https://registry.npmmirror.com/-/binary/playwright/builds/chromium/1200/chromium-linux.zip`。
+- 其他可选参数：`INSTALL_CODE_SERVER=false`（跳过 GitHub 上的 `code-server`）、`CODE_SERVER_MIRROR`（替换 `code-server` 下载前缀），以及基础镜像覆盖参数 `GOLANG_IMAGE`、`UBUNTU_IMAGE`、`PLAYWRIGHT_IMAGE`、`DISTROLESS_IMAGE`。
+
+## 派生镜像：沙箱内置 Coding Harness（对接宿主机 Magpie）
+
+如需在沙箱内直接运行 Claude Code、Codex、OpenCode，同时把真实 API Key / 订阅凭据留在宿主机的 Magpie 网关（默认 `http://host.docker.internal:3425`），可构建派生镜像：
+
+```bash
+make harness-image BUILD_FLAGS="--build-arg NPM_REGISTRY=https://registry.npmmirror.com"
+MANAGER_API_KEY=dev ./bin/sandbox-manager --image sandbox-agent/sandbox-harness:dev --runtime runc
+```
+
+容器启动时会自动执行 `sync-magpie-config` 从 `$MAGPIE_URL/v1/models` 同步可用模型并生成三套配置；也可在沙箱内随时运行 `sync-magpie-config --list` 查看模型或 `sync-magpie-config --claude <id> --codex <id> --opencode <id>` 切换默认模型（平台模式可通过 `env` 传 `MAGPIE_URL=http://magpie.cred` 走 `egress-proxy` 凭据注入）。
+
+镜像架构跟随构建平台（Apple Silicon 上默认 arm64，并下载 arm64 的 Node.js）。需要 amd64 镜像（例如部署到 gVisor 集群）时显式指定平台：
+
+```bash
+make image BUILD_FLAGS="--platform linux/amd64 --build-arg GOPROXY=https://goproxy.cn,direct ..."
+```

@@ -1,0 +1,54 @@
+<script setup lang="ts">
+import ChatPane from './components/ChatPane.vue';
+import WorkspacePane from './components/WorkspacePane.vue';
+import { useQaStudio } from './composables/useQaStudio';
+
+const studio = useQaStudio();
+</script>
+
+<template>
+  <div class="studio-shell">
+    <div v-if="studio.health.value && !studio.health.value.manager_reachable" class="global-warn">
+      未检测到单机 <code>sandbox-manager</code>（请确认已在 <code>127.0.0.1:8080</code> 启动）。
+    </div>
+    <div class="studio-split">
+      <ChatPane
+        :sessions="studio.sessions.value"
+        :active-session="studio.activeSession.value"
+        :target-url="studio.targetUrlInput.value"
+        :harness="studio.selectedHarness.value"
+        :model="studio.selectedModel.value"
+        :models="studio.availableModels.value"
+        :draft="studio.draft.value"
+        :is-creating="studio.isCreatingSession.value"
+        :is-running="studio.isRunning.value"
+        :need-human-reason="studio.activeNeedHuman.value"
+        :error-message="studio.errorMessage.value"
+        @update:target-url="(v) => (studio.targetUrlInput.value = v)"
+        @update:harness="(v) => (studio.selectedHarness.value = v)"
+        @update:model="(v) => (studio.selectedModel.value = v)"
+        @update:draft="(v) => (studio.draft.value = v)"
+        @select-session="studio.selectSession"
+        @create-session="studio.createNewSession"
+        @delete-session="studio.removeSession"
+        @sync-target-url="studio.syncTargetUrl"
+        @send="studio.sendPrompt"
+        @stop="studio.stopRun"
+        @resume-after-takeover="studio.resumeAfterTakeover"
+        @open-report="studio.switchRightTab('report')"
+      />
+      <WorkspacePane
+        :session="studio.activeSession.value"
+        :active-tab="studio.activeTab.value"
+        :is-running="studio.isRunning.value"
+        :is-refreshing-report="studio.isRefreshingReport.value"
+        :need-human-reason="studio.activeNeedHuman.value"
+        :workspace-files="studio.workspaceFiles.value"
+        @switch-tab="studio.switchRightTab"
+        @refresh-report="studio.refreshReport"
+        @refresh-files="studio.refreshFiles"
+        @create-session="studio.createNewSession"
+      />
+    </div>
+  </div>
+</template>
