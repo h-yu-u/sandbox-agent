@@ -77,7 +77,10 @@ class FakeSandbox {
   started = 0;
   release: (() => void) | null = null;
   deleted: string[] = [];
-  async startProcess() {
+  cmds: string[] = [];
+  files: Record<string, string> = {};
+  async startProcess(_sb: string, cmd: string) {
+    this.cmds.push(cmd);
     this.started += 1;
     return { id: `p${this.started}`, pid: 1, status: 'running' };
   }
@@ -93,11 +96,14 @@ class FakeSandbox {
   async deleteFile(_sb: string, p: string) {
     this.deleted.push(p);
   }
-  async readFileBytes() {
-    return null;
+  async readFileBytes(_sb: string, p: string) {
+    const v = this.files[p];
+    return v === undefined ? null : { bytes: Buffer.from(v), contentType: 'application/json' };
   }
-  async listFiles() {
-    return [];
+  async listFiles(_sb: string, dir: string) {
+    return Object.keys(this.files)
+      .filter((p) => p.startsWith(`${dir}/`) && !p.slice(dir.length + 1).includes('/'))
+      .map((p) => ({ name: p.slice(dir.length + 1), path: p, is_dir: false, size: this.files[p].length }));
   }
 }
 
@@ -173,5 +179,66 @@ describe('chat endpoint', () => {
     const r = await fetch(`${base}/api/sessions`, { headers: { Origin: 'https://evil.example' } });
     expect(r.status).toBe(403);
     expect(r.headers.get('access-control-allow-origin')).toBeNull();
+  });
+});
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type Json = any;
+
+describe('replay endpoints', () => {
+  const caseJson = JSON.stringify({ name: 'demo', app: { url: 'http://app/' }, env: { network: { mode: 'replay' } },
+    steps: [{ ref: 'loader', action: 'press' }] });
+  const reportJson = (ok: boolean) => JSON.stringify({ ok, mode: 'semantic', strict: true, repeat: 1,
+    passed: ok ? 1 : 0, failed: ok ? 0 : 1, summary: { demo: { runs: 1, passed: ok ? 1 : 0, stable: true } },
+    runs: [{ case: 'demo', run: 1, ok, steps: [] }] });
+
+  it('lists cases and the newest report, or the one asked for', async () => {
+    const { base, sandbox } = await start();
+    sandbox.files['.sandbox/replay/cases/demo.json'] = caseJson;
+    sandbox.files['.sandbox/replay/cases/notes.txt'] = 'x';
+    sandbox.files['.sandbox/replay/reports/20261201-000000.json'] = reportJson(false);
+    sandbox.files['.sandbox/replay/reports/20261213-000000.json'] = reportJson(true);
+    const r = await fetch(`${base}/api/sessions/qa_1/replay`);
+    const body: Json = await r.json();
+    expect(body.cases.map((c: { name: string }) => c.name)).toEqual(['demo']);
+    expect(body.reports).toEqual(['20261213-000000.json', '20261201-000000.json']);
+    expect(body.report.file).toBe('20261213-000000.json');
+    expect(body.report.ok).toBe(true);
+    const older: Json = await (await fetch(`${base}/api/sessions/qa_1/replay?report=20261201-000000.json`)).json();
+    expect(older.report.ok).toBe(false);
+    const unknown: Json = await (await fetch(`${base}/api/sessions/qa_1/replay?report=../x.json`)).json();
+    expect(unknown.report.file).toBe('20261213-000000.json');
+  });
+
+  it('runs sandboxd replay and answers with the report it wrote', async () => {
+    const { base, sandbox } = await start();
+    const resp = fetch(`${base}/api/sessions/qa_1/replay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cases: ['demo'], repeat: 2 }),
+    });
+    await until(() => sandbox.release !== null);
+    expect(sandbox.cmds[0]).toContain("'.sandbox/replay/cases/demo.json'");
+    expect(sandbox.cmds[0]).toContain("'-repeat' '2'");
+    // A chat cannot start while the replay runs.
+    expect((await chat(base)).status).toBe(409);
+    const out = /'\.sandbox\/replay\/reports\/([^']+)'/.exec(sandbox.cmds[0])![1];
+    sandbox.files[`.sandbox/replay/reports/${out}`] = reportJson(true);
+    sandbox.release!();
+    const body: Json = await (await resp).json();
+    expect(body.exitCode).toBe(0);
+    expect(body.report.file).toBe(out);
+    expect(body.report.ok).toBe(true);
+  });
+
+  it('refuses bad case names', async () => {
+    const { base, sandbox } = await start();
+    const r = await fetch(`${base}/api/sessions/qa_1/replay`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cases: ['../../etc'] }),
+    });
+    expect(r.status).toBe(400);
+    expect(sandbox.started).toBe(0);
   });
 });

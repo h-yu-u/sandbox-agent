@@ -20,6 +20,8 @@ sandboxd 可以把 agent 在页面上的一次操作录成用例，之后在干�
 
 建议把 `.sandbox/replay/` 提交到业务仓库，用例和 fixture 跟代码一起评审。
 
+在 harness 镜像里，agent 也可以直接用 `qa-browser` 完成同样的流程（`qa-browser env`、`record start/stop`、`agent act`、`replay`，见 `images/sandbox-harness/rootfs/etc/sandbox-harness/qa-sop.md`）。QA Studio（`apps/qa-web`）的「回放用例」页签列出沙箱里录好的用例，可以勾选后按次数、模式回放，并逐条展示历史回放报告：每次运行的步骤、失败原因、未命中的 mock 和失败截图。
+
 ## 步骤格式
 
 ```json

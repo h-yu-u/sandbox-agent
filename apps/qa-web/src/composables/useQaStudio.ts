@@ -5,11 +5,12 @@ import type {
   HarnessKind,
   HealthResponse,
   QaSession,
+  ReplayOverview,
   StreamEvent,
   WorkspaceFileEntry,
 } from '../types/qa';
 
-export type RightTab = 'browser' | 'report' | 'dev';
+export type RightTab = 'browser' | 'report' | 'replay' | 'dev';
 
 export function useQaStudio() {
   const health = ref<HealthResponse | null>(null);
@@ -21,6 +22,10 @@ export function useQaStudio() {
   const draft = ref('');
   const activeTab = ref<RightTab>('browser');
   const workspaceFiles = ref<WorkspaceFileEntry[]>([]);
+  const replay = ref<ReplayOverview | null>(null);
+  const replayOutput = ref('');
+  const isLoadingReplay = ref(false);
+  const isReplaying = ref(false);
 
   const isLoadingInit = ref(true);
   const isCreatingSession = ref(false);
@@ -89,15 +94,19 @@ export function useQaStudio() {
   }
 
   async function selectSession(sessionId: string): Promise<void> {
-    if (isRunning.value) return;
+    if (isRunning.value || isReplaying.value) return;
     errorMessage.value = null;
     activeSessionId.value = sessionId;
+    replay.value = null;
+    replayOutput.value = '';
     try {
       const fresh = await api.getSession(sessionId);
       upsertSession(fresh);
       syncControlsFromSession(fresh);
       if (activeTab.value === 'dev') {
         await refreshFiles();
+      } else if (activeTab.value === 'replay') {
+        await refreshReplay();
       }
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '加载会话失败';
@@ -283,9 +292,59 @@ export function useQaStudio() {
     workspaceFiles.value = await api.fetchWorkspaceFiles(s.id);
   }
 
+  async function refreshReplay(report?: string): Promise<void> {
+    const s = activeSession.value;
+    if (!s || isLoadingReplay.value) return;
+    isLoadingReplay.value = true;
+    try {
+      replay.value = await api.fetchReplay(s.id, report);
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '读取回放用例失败';
+    } finally {
+      isLoadingReplay.value = false;
+    }
+  }
+
+  async function startReplay(input: {
+    cases: string[];
+    repeat: number;
+    mode: 'semantic' | 'interactive';
+    strict: boolean;
+  }): Promise<void> {
+    const s = activeSession.value;
+    if (!s || isRunning.value || isReplaying.value) return;
+    isReplaying.value = true;
+    replayOutput.value = '';
+    errorMessage.value = null;
+    try {
+      const res = await api.runReplay(s.id, input);
+      replay.value = res.overview;
+      replayOutput.value = res.stopped ? `${res.output}\n回放已手动停止。` : res.output;
+      if (!res.report && !res.stopped) {
+        errorMessage.value = `回放没有生成报告（退出码 ${res.exitCode ?? '未知'}）`;
+      }
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '回放失败';
+    } finally {
+      isReplaying.value = false;
+    }
+  }
+
+  async function stopReplay(): Promise<void> {
+    const s = activeSession.value;
+    if (!s || !isReplaying.value) return;
+    try {
+      await api.stopSessionRun(s.id);
+    } catch {
+      // ignore if already finished
+    }
+  }
+
   async function switchRightTab(tab: RightTab): Promise<void> {
     activeTab.value = tab;
-    if (tab === 'report') {
+    if (tab === 'replay') {
+      await refreshReplay();
+    } else if (tab === 'report') {
       await refreshReport();
     } else if (tab === 'dev') {
       await refreshFiles();
@@ -324,5 +383,12 @@ export function useQaStudio() {
     refreshReport,
     refreshFiles,
     switchRightTab,
+    replay,
+    replayOutput,
+    isLoadingReplay,
+    isReplaying,
+    refreshReplay,
+    startReplay,
+    stopReplay,
   };
 }

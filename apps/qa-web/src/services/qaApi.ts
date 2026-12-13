@@ -3,6 +3,8 @@ import type {
   HealthResponse,
   QaReport,
   QaSession,
+  ReplayOverview,
+  ReplayReportView,
   StreamEvent,
   WorkspaceFileEntry,
 } from '../types/qa';
@@ -82,6 +84,29 @@ export function fetchReport(sessionId: string): Promise<{ report: QaReport | nul
   return fetchJson<{ report: QaReport | null; artifacts: string[] }>(
     `/api/sessions/${encodeURIComponent(sessionId)}/report`,
   );
+}
+
+export function fetchReplay(sessionId: string, report?: string): Promise<ReplayOverview> {
+  const q = report ? `?report=${encodeURIComponent(report)}` : '';
+  return fetchJson<ReplayOverview>(`/api/sessions/${encodeURIComponent(sessionId)}/replay${q}`);
+}
+
+export interface ReplayRunResult {
+  exitCode: number | null;
+  stopped: boolean;
+  output: string;
+  report: ReplayReportView | null;
+  overview: ReplayOverview;
+}
+
+export function runReplay(
+  sessionId: string,
+  input: { cases: string[]; repeat: number; mode: 'semantic' | 'interactive'; strict: boolean },
+): Promise<ReplayRunResult> {
+  return fetchJson<ReplayRunResult>(`/api/sessions/${encodeURIComponent(sessionId)}/replay`, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
 }
 
 export async function fetchWorkspaceFiles(sessionId: string): Promise<WorkspaceFileEntry[]> {
