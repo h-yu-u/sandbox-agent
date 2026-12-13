@@ -229,6 +229,16 @@ export class SandboxClient {
     }
   }
 
+  async deleteFile(sandboxId: string, relPath: string): Promise<void> {
+    const q = new URLSearchParams({ path: relPath });
+    await this.requestJson(
+      'DELETE',
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/api/files?${q.toString()}`,
+      undefined,
+      10_000,
+    );
+  }
+
   async listFiles(sandboxId: string, relPath = '', recursive = false): Promise<SandboxFileEntry[]> {
     try {
       const q = new URLSearchParams();

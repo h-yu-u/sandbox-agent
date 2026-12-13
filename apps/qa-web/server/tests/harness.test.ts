@@ -133,3 +133,10 @@ describe('helpers and report normalization', () => {
     expect(report?.artifacts).toEqual(['artifacts/bug.png']);
   });
 });
+
+describe('buildPromptWithContext flag safety', () => {
+  it('never lets a prompt start with a dash', () => {
+    expect(buildPromptWithContext('--help me test')).not.toMatch(/^-/);
+    expect(buildPromptWithContext('-x', 'https://a.example')).not.toMatch(/^-/);
+  });
+});

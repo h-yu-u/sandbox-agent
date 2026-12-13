@@ -29,10 +29,12 @@ export class SessionStore {
 
   persist(): void {
     const dir = path.dirname(this.filePath);
-    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     const tmp = `${this.filePath}.tmp`;
     const list = this.list();
-    fs.writeFileSync(tmp, JSON.stringify(list, null, 2) + '\n', 'utf-8');
+    // Sessions hold sandbox tokens (inside vncUrl): keep the file private.
+    fs.writeFileSync(tmp, JSON.stringify(list, null, 2) + '\n', { encoding: 'utf-8', mode: 0o600 });
+    fs.chmodSync(tmp, 0o600);
     fs.renameSync(tmp, this.filePath);
   }
 
