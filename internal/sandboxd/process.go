@@ -13,6 +13,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 )
 
 // CommandSpec describes what to run. Either Cmd (run through the shell,
@@ -77,6 +78,10 @@ type OutputBuffer struct {
 	offset  int64 // total bytes ever written
 	closed  bool
 	notify  chan struct{}
+	// pending holds, per stream, the bytes of a UTF-8 character cut off at
+	// the end of the last write, so a chunk never splits a character (JSON
+	// would turn the halves into U+FFFD).
+	pending map[string][]byte
 }
 
 // Chunk is one piece of output.
@@ -96,6 +101,43 @@ func (b *OutputBuffer) Write(stream string, p []byte) {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if held := b.pending[stream]; len(held) > 0 {
+		p = append(append([]byte(nil), held...), p...)
+		delete(b.pending, stream)
+	}
+	if cut := incompleteUTF8Tail(p); cut > 0 {
+		if b.pending == nil {
+			b.pending = map[string][]byte{}
+		}
+		b.pending[stream] = append([]byte(nil), p[len(p)-cut:]...)
+		p = p[:len(p)-cut]
+		if len(p) == 0 {
+			return
+		}
+	}
+	b.append(stream, p)
+}
+
+// incompleteUTF8Tail returns how many bytes at the end of p are the start of
+// a UTF-8 character whose remaining bytes have not arrived yet.
+func incompleteUTF8Tail(p []byte) int {
+	for i := 1; i <= utf8.UTFMax-1 && i <= len(p); i++ {
+		c := p[len(p)-i]
+		if c < 0x80 {
+			return 0 // ASCII: nothing pending
+		}
+		if c >= 0xC0 { // leading byte
+			if utf8.FullRune(p[len(p)-i:]) {
+				return 0
+			}
+			return i
+		}
+	}
+	return 0
+}
+
+// append adds p as a chunk; the caller holds b.mu.
+func (b *OutputBuffer) append(stream string, p []byte) {
 	b.chunks = append(b.chunks, Chunk{Stream: stream, Data: string(p), Offset: b.offset})
 	b.offset += int64(len(p))
 	b.size += len(p)
@@ -112,6 +154,12 @@ func (b *OutputBuffer) Close() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if !b.closed {
+		for _, stream := range []string{"stdout", "stderr"} {
+			if held := b.pending[stream]; len(held) > 0 {
+				b.append(stream, held) // flush a truncated character as is
+			}
+		}
+		b.pending = nil
 		b.closed = true
 		close(b.notify)
 	}

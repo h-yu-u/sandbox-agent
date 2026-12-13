@@ -10,6 +10,8 @@ export default defineConfig({
       '/api': {
         target: process.env.QA_BFF_URL || 'http://127.0.0.1:8787',
         changeOrigin: true,
+        // The BFF refuses requests without this token when QA_BFF_TOKEN is set.
+        headers: process.env.QA_BFF_TOKEN ? { Authorization: `Bearer ${process.env.QA_BFF_TOKEN}` } : {},
       },
     },
   },

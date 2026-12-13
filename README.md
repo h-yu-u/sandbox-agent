@@ -153,6 +153,7 @@ make server-image BUILD_FLAGS="--build-arg GOPROXY=https://goproxy.cn,direct"
 
 说明：
 - 上面示例中的 `CHROMIUM_ZIP_URL` 适用于 `arm64`（Apple Silicon / Linux ARM64），传 `BROWSER_SOURCE=zip` 时会完全跳过 `mcr.microsoft.com` 镜像拉取；`amd64` 可换为 `https://registry.npmmirror.com/-/binary/playwright/builds/chromium/1200/chromium-linux.zip`。
+- 建议同时传 `CHROMIUM_ZIP_SHA256=<zip 的 sha256>`，构建时会校验下载的 Chromium；不传只打印警告。两个示例 URL 的 build 号（1243 / 1200）不同，请按 `PLAYWRIGHT_VERSION` 对应的 Chromium 版本选择，保证两种架构一致。
 - 其他可选参数：`INSTALL_CODE_SERVER=false`（跳过 GitHub 上的 `code-server`）、`CODE_SERVER_MIRROR`（替换 `code-server` 下载前缀），以及基础镜像覆盖参数 `GOLANG_IMAGE`、`UBUNTU_IMAGE`、`PLAYWRIGHT_IMAGE`、`DISTROLESS_IMAGE`。
 
 ## 派生镜像：沙箱内置 Coding Harness（对接宿主机 Magpie）
@@ -165,6 +166,10 @@ MANAGER_API_KEY=dev ./bin/sandbox-manager --image sandbox-agent/sandbox-harness:
 ```
 
 容器启动时会自动执行 `sync-magpie-config` 从 `$MAGPIE_URL/v1/models` 同步可用模型并生成三套配置；也可在沙箱内随时运行 `sync-magpie-config --list` 查看模型或 `sync-magpie-config --claude <id> --codex <id> --opencode <id>` 切换默认模型（平台模式可通过 `env` 传 `MAGPIE_URL=http://magpie.cred` 走 `egress-proxy` 凭据注入）。
+
+注意：
+- 直连宿主机的 Magpie 不经过 `egress-proxy` 白名单，沙箱内任何代码（包括被测网页诱导 agent 执行的代码）都能调用 Magpie 上的模型。多人或不可信场景请用平台模式（`MAGPIE_URL=http://magpie.cred`，由 egress-proxy 注入凭据），并为 Magpie 设置真实的 `MAGPIE_API_KEY`，不要沿用默认值 `magpie`。
+- Linux 上的 Docker 默认解析不到 `host.docker.internal`（manager 不会添加 `host-gateway` 映射），需要把 `MAGPIE_URL` 改成宿主机可达的地址。
 
 镜像架构跟随构建平台（Apple Silicon 上默认 arm64，并下载 arm64 的 Node.js）。需要 amd64 镜像（例如部署到 gVisor 集群）时显式指定平台：
 
