@@ -65,6 +65,7 @@ spec:
             - {name: K8S_WORKSPACE_SIZE, value: 10Gi}
             - {name: SANDBOX_EGRESS_PROXY, value: "http://egress.sandbox-system.svc.cluster.local:3128"}
             - {name: PREVIEW_DOMAIN, value: ""}
+            - {name: METRICS_ADDR, value: ":9090"} # Prometheus /metrics
             - name: MANAGER_API_KEY
               valueFrom: {secretKeyRef: {name: sandbox-agent, key: MANAGER_API_KEY}}
             - name: INTERNAL_SECRET
@@ -72,7 +73,7 @@ spec:
             # As a node of a control plane instead of standalone:
             # - {name: CONTROLPLANE_URL, value: "http://controlplane.sandbox-system.svc:8080"}
             # - {name: NODE_ADVERTISE_URL, value: "http://sandbox-manager.sandbox-system.svc:8080"}
-          ports: [{containerPort: 8080, name: http}]
+          ports: [{containerPort: 8080, name: http}, {containerPort: 9090, name: metrics}]
           readinessProbe: {httpGet: {path: /healthz, port: 8080}}
           securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
 ---
@@ -105,11 +106,12 @@ spec:
           command: [/usr/local/bin/egress-proxy]
           env:
             - {name: EGRESS_ALLOW, value: "*"} # standalone: one allowlist for all
+            - {name: METRICS_ADDR, value: ":9090"} # Prometheus /metrics
             # With a control plane, per-org policies and credentials instead:
             # - {name: CONTROLPLANE_URL, value: "http://controlplane.sandbox-system.svc:8080"}
             - name: INTERNAL_SECRET
               valueFrom: {secretKeyRef: {name: sandbox-agent, key: INTERNAL_SECRET}}
-          ports: [{containerPort: 3128, name: proxy}]
+          ports: [{containerPort: 3128, name: proxy}, {containerPort: 9090, name: metrics}]
           readinessProbe: {httpGet: {path: /healthz, port: 3128}}
           securityContext: {runAsNonRoot: true, runAsUser: 65532, runAsGroup: 65532, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
 ---

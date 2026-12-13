@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/h-yu-u/sandbox-agent/internal/gateway"
+	"github.com/h-yu-u/sandbox-agent/internal/metrics"
 	"github.com/h-yu-u/sandbox-agent/internal/routes"
 )
 
@@ -33,6 +34,7 @@ func main() {
 	flag.BoolVar(&cfg.PublicPreviews, "public-previews", os.Getenv("PUBLIC_PREVIEWS") == "1", "previews need no access token")
 	tlsCert := flag.String("tls-cert", env("TLS_CERT_FILE", ""), "wildcard certificate (PEM) for *.<domain>")
 	tlsKey := flag.String("tls-key", env("TLS_KEY_FILE", ""), "private key (PEM)")
+	metricsAddr := flag.String("metrics-addr", env("METRICS_ADDR", ""), "serve Prometheus /metrics on this address (empty: off); keep it off public interfaces")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -62,6 +64,7 @@ func main() {
 		os.Exit(1)
 	}
 
+	metrics.Serve(ctx, *metricsAddr, log)
 	srv := &http.Server{Addr: *addr, Handler: gateway.New(cfg, rt, log), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()

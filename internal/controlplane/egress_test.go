@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"slices"
 	"testing"
+	"time"
 )
 
 func TestCovers(t *testing.T) {
@@ -99,5 +100,27 @@ func TestParseCredentialKeys(t *testing.T) {
 		if _, err := ParseCredentialKeys(bad); err == nil {
 			t.Errorf("accepted %q", bad)
 		}
+	}
+}
+
+func TestKeyCache(t *testing.T) {
+	var c keyCache
+	t0 := time.Now()
+	if _, ok := c.get("h", t0); ok {
+		t.Fatal("empty cache hit")
+	}
+	c.put("h", cachedKey{id: "k1", org: "o", exp: t0.Add(keyCacheTTL)}, t0)
+	if k, ok := c.get("h", t0.Add(time.Second)); !ok || k.org != "o" {
+		t.Fatal("miss")
+	}
+	if _, ok := c.get("h", t0.Add(keyCacheTTL+time.Second)); ok {
+		t.Fatal("expired entry served")
+	}
+	c.forget("k1")
+	if _, ok := c.get("h", t0); ok {
+		t.Fatal("revoked key still cached")
+	}
+	if !c.shouldTouch("k1", t0) || c.shouldTouch("k1", t0.Add(time.Second)) || !c.shouldTouch("k1", t0.Add(keyTouchEvery)) {
+		t.Fatal("last_used_at throttling")
 	}
 }

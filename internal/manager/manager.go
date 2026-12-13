@@ -21,6 +21,7 @@ import (
 
 	"github.com/h-yu-u/sandbox-agent/internal/docker"
 	"github.com/h-yu-u/sandbox-agent/internal/egress"
+	"github.com/h-yu-u/sandbox-agent/internal/metrics"
 )
 
 const (
@@ -103,15 +104,18 @@ func (c *Config) setDefaults() {
 
 // Sandbox is the public view of a sandbox.
 type Sandbox struct {
-	ID          string            `json:"id"`
-	State       string            `json:"state"` // starting | running | paused | stopped
-	Image       string            `json:"image"`
-	Runtime     string            `json:"runtime"`
-	CreatedAt   time.Time         `json:"created_at"`
-	LastActive  time.Time         `json:"last_active"`
-	IdleTimeout int               `json:"idle_timeout_s"`
-	OnIdle      string            `json:"on_idle"`
-	Metadata    map[string]string `json:"metadata,omitempty"`
+	ID    string `json:"id"`
+	State string `json:"state"` // starting | running | paused | hibernated | stopped
+	// PauseKeepsMemory: pause freezes processes (true, Docker) or keeps
+	// only the workspace (false, Kubernetes: the state is then "hibernated").
+	PauseKeepsMemory bool              `json:"pause_keeps_memory"`
+	Image            string            `json:"image"`
+	Runtime          string            `json:"runtime"`
+	CreatedAt        time.Time         `json:"created_at"`
+	LastActive       time.Time         `json:"last_active"`
+	IdleTimeout      int               `json:"idle_timeout_s"`
+	OnIdle           string            `json:"on_idle"`
+	Metadata         map[string]string `json:"metadata,omitempty"`
 	// SandboxdURL is the sandbox's direct API address on the host.
 	SandboxdURL string `json:"sandboxd_url,omitempty"`
 	// Token authenticates against sandboxd (Bearer, ?token= or cookie).
@@ -133,6 +137,13 @@ type CreateRequest struct {
 	OnIdle      string            `json:"on_idle,omitempty"` // pause | delete
 	Env         map[string]string `json:"env,omitempty"`
 	Metadata    map[string]string `json:"metadata,omitempty"`
+}
+
+// isPaused: a state Resume brings back. "paused" keeps memory (Docker
+// freeze), "hibernated" only the workspace (Kubernetes), "stopped" is a
+// container that exited.
+func isPaused(state string) bool {
+	return state == "paused" || state == "hibernated" || state == "stopped"
 }
 
 // ErrNotFound is returned for unknown sandbox IDs.
@@ -320,6 +331,7 @@ func (m *Manager) waitReady(ctx context.Context, sb *Sandbox) error {
 }
 
 func (m *Manager) withActivity(sb *Sandbox) {
+	sb.PauseKeepsMemory = m.b.PauseKeepsMemory()
 	m.mu.Lock()
 	sb.LastActive = m.activity[sb.ID]
 	if sb.LastActive.IsZero() {
@@ -416,8 +428,8 @@ func (m *Manager) Resume(ctx context.Context, id string) (*Sandbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	switch sb.State {
-	case "paused", "stopped":
+	if was := sb.State; isPaused(was) {
+		start := time.Now()
 		if err := m.b.Resume(ctx, id); err != nil {
 			return nil, err
 		}
@@ -427,7 +439,8 @@ func (m *Manager) Resume(ctx context.Context, id string) (*Sandbox, error) {
 		if err := m.waitReady(ctx, sb); err != nil {
 			return nil, err
 		}
-		m.log.Info("sandbox resumed", "id", id, "was", "stopped or paused")
+		metrics.Since(metrics.Resume.WithLabelValues(was), start)
+		m.log.Info("sandbox resumed", "id", id, "was", was)
 	}
 	m.touch(id)
 	return m.Get(ctx, id)
@@ -440,7 +453,7 @@ func (m *Manager) Ensure(ctx context.Context, id string) (*Sandbox, error) {
 	if err != nil {
 		return nil, err
 	}
-	if sb.State == "paused" || sb.State == "stopped" {
+	if isPaused(sb.State) {
 		return m.Resume(ctx, id)
 	}
 	return sb, nil

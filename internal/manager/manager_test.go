@@ -317,6 +317,7 @@ func (b *memBackend) Delete(ctx context.Context, id string, keep bool) error {
 	return nil
 }
 func (b *memBackend) Pause(ctx context.Context, id string) error  { return nil }
+func (b *memBackend) PauseKeepsMemory() bool                      { return true }
 func (b *memBackend) Resume(ctx context.Context, id string) error { return nil }
 
 func TestMaxSandboxesConcurrent(t *testing.T) {

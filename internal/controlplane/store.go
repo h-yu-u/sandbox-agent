@@ -22,7 +22,10 @@ import (
 var migrationsFS embed.FS
 
 // Store is the PostgreSQL persistence layer.
-type Store struct{ db *pgxpool.Pool }
+type Store struct {
+	db   *pgxpool.Pool
+	keys keyCache
+}
 
 // ErrNotFound is returned when a row does not exist (or is not visible).
 var ErrNotFound = errors.New("not found")
@@ -180,17 +183,6 @@ func (s *Store) CreateAPIKey(ctx context.Context, orgID, name string) (string, A
 	return key, k, err
 }
 
-// AuthAPIKey resolves a secret key to (key id, org id).
-func (s *Store) AuthAPIKey(ctx context.Context, key string) (string, string, error) {
-	var id, org string
-	err := s.db.QueryRow(ctx, `UPDATE api_keys SET last_used_at=now() WHERE hash=$1 AND revoked_at IS NULL RETURNING id, org_id`,
-		hashKey(key)).Scan(&id, &org)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", "", ErrNotFound
-	}
-	return id, org, err
-}
-
 func (s *Store) ListAPIKeys(ctx context.Context, orgID string) ([]APIKey, error) {
 	rows, err := s.db.Query(ctx, `SELECT id,org_id,name,prefix,created_at,last_used_at,revoked_at FROM api_keys WHERE org_id=$1 ORDER BY created_at`, orgID)
 	if err != nil {
@@ -204,6 +196,7 @@ func (s *Store) ListAPIKeys(ctx context.Context, orgID string) ([]APIKey, error)
 
 func (s *Store) RevokeAPIKey(ctx context.Context, id string) error {
 	t, err := s.db.Exec(ctx, `UPDATE api_keys SET revoked_at=now() WHERE id=$1 AND revoked_at IS NULL`, id)
+	s.keys.forget(id)
 	if err == nil && t.RowsAffected() == 0 {
 		return ErrNotFound
 	}
@@ -221,27 +214,30 @@ type Node struct {
 	Draining bool      `json:"draining"`
 	LastSeen time.Time `json:"last_seen"`
 	Online   bool      `json:"online"`
+	// PauseKeepsMemory: pause freezes processes (Docker). False: pause
+	// keeps only the disk and the sandbox is "hibernated" (Kubernetes).
+	PauseKeepsMemory bool `json:"pause_keeps_memory"`
 }
 
 const nodeOfflineAfter = 45 * time.Second
 
 func (s *Store) UpsertNode(ctx context.Context, n Node) error {
 	_, err := s.db.Exec(ctx, `
-		INSERT INTO nodes(name,url,capacity,running,runtimes,last_seen) VALUES ($1,$2,$3,$4,$5,now())
-		ON CONFLICT (name) DO UPDATE SET url=$2, capacity=$3, running=$4, runtimes=$5, last_seen=now()`,
-		n.Name, n.URL, n.Capacity, n.Running, n.Runtimes)
+		INSERT INTO nodes(name,url,capacity,running,runtimes,pause_keeps_memory,last_seen) VALUES ($1,$2,$3,$4,$5,$6,now())
+		ON CONFLICT (name) DO UPDATE SET url=$2, capacity=$3, running=$4, runtimes=$5, pause_keeps_memory=$6, last_seen=now()`,
+		n.Name, n.URL, n.Capacity, n.Running, n.Runtimes, n.PauseKeepsMemory)
 	return err
 }
 
 func scanNode(r pgx.CollectableRow) (Node, error) {
 	var n Node
-	err := r.Scan(&n.Name, &n.URL, &n.Capacity, &n.Running, &n.Runtimes, &n.Draining, &n.LastSeen)
+	err := r.Scan(&n.Name, &n.URL, &n.Capacity, &n.Running, &n.Runtimes, &n.Draining, &n.LastSeen, &n.PauseKeepsMemory)
 	n.Online = time.Since(n.LastSeen) < nodeOfflineAfter
 	return n, err
 }
 
 func (s *Store) ListNodes(ctx context.Context) ([]Node, error) {
-	rows, err := s.db.Query(ctx, `SELECT name,url,capacity,running,runtimes,draining,last_seen FROM nodes ORDER BY name`)
+	rows, err := s.db.Query(ctx, `SELECT name,url,capacity,running,runtimes,draining,last_seen,pause_keeps_memory FROM nodes ORDER BY name`)
 	if err != nil {
 		return nil, err
 	}
@@ -249,7 +245,7 @@ func (s *Store) ListNodes(ctx context.Context) ([]Node, error) {
 }
 
 func (s *Store) GetNode(ctx context.Context, name string) (Node, error) {
-	rows, err := s.db.Query(ctx, `SELECT name,url,capacity,running,runtimes,draining,last_seen FROM nodes WHERE name=$1`, name)
+	rows, err := s.db.Query(ctx, `SELECT name,url,capacity,running,runtimes,draining,last_seen,pause_keeps_memory FROM nodes WHERE name=$1`, name)
 	if err != nil {
 		return Node{}, err
 	}
@@ -345,15 +341,21 @@ type SandboxRecord struct {
 	CreatedAt   time.Time         `json:"created_at"`
 	UpdatedAt   time.Time         `json:"updated_at"`
 	LastActive  time.Time         `json:"last_active"`
+	// PauseKeepsMemory says what pause does on this sandbox's node: true
+	// freezes it (processes and dev servers survive, ~50 ms to resume);
+	// false hibernates it (state "hibernated": only /workspace survives,
+	// resuming is a cold start).
+	PauseKeepsMemory bool `json:"pause_keeps_memory"`
 }
 
-const sandboxCols = `id,org_id,COALESCE(node,''),template,image,runtime,memory_mb,cpus,state,error,idle_timeout_s,on_idle,metadata,created_at,updated_at,last_active`
+const sandboxCols = `id,org_id,COALESCE(node,''),template,image,runtime,memory_mb,cpus,state,error,idle_timeout_s,on_idle,metadata,created_at,updated_at,last_active,
+	COALESCE((SELECT pause_keeps_memory FROM nodes WHERE nodes.name=sandboxes.node),true)`
 
 func scanSandbox(r pgx.CollectableRow) (SandboxRecord, error) {
 	var sb SandboxRecord
 	var meta []byte
 	err := r.Scan(&sb.ID, &sb.OrgID, &sb.Node, &sb.Template, &sb.Image, &sb.Runtime, &sb.MemoryMB, &sb.CPUs,
-		&sb.State, &sb.Error, &sb.IdleTimeout, &sb.OnIdle, &meta, &sb.CreatedAt, &sb.UpdatedAt, &sb.LastActive)
+		&sb.State, &sb.Error, &sb.IdleTimeout, &sb.OnIdle, &meta, &sb.CreatedAt, &sb.UpdatedAt, &sb.LastActive, &sb.PauseKeepsMemory)
 	_ = json.Unmarshal(meta, &sb.Metadata)
 	return sb, err
 }
@@ -410,7 +412,7 @@ func (s *Store) InsertSandbox(ctx context.Context, sb SandboxRecord) error {
 				return err
 			}
 			if err := tx.QueryRow(ctx, `SELECT count(*) FROM sandboxes WHERE node=$1 AND deleted_at IS NULL
-				AND state IN ('creating','running','paused')`, sb.Node).Scan(&load); err != nil {
+				AND state IN ('creating','running','paused','hibernated')`, sb.Node).Scan(&load); err != nil {
 				return err
 			}
 			if load >= capacity {
@@ -591,9 +593,28 @@ func isUniqueViolation(err error) bool {
 }
 
 // NodeLoad counts sandboxes holding resources on each node.
+// CountByState counts live sandboxes per state.
+func (s *Store) CountByState(ctx context.Context) (map[string]int, error) {
+	rows, err := s.db.Query(ctx, `SELECT state, count(*) FROM sandboxes WHERE deleted_at IS NULL GROUP BY state`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int{}
+	for rows.Next() {
+		var st string
+		var n int
+		if err := rows.Scan(&st, &n); err != nil {
+			return nil, err
+		}
+		out[st] = n
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) NodeLoad(ctx context.Context) (map[string]int, error) {
 	rows, err := s.db.Query(ctx, `SELECT node, count(*) FROM sandboxes
-		WHERE deleted_at IS NULL AND node IS NOT NULL AND state IN ('creating','running','paused') GROUP BY node`)
+		WHERE deleted_at IS NULL AND node IS NOT NULL AND state IN ('creating','running','paused','hibernated') GROUP BY node`)
 	if err != nil {
 		return nil, err
 	}

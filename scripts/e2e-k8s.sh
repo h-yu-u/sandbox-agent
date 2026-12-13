@@ -48,7 +48,7 @@ run() { curl -fsS -H "$A" -X POST "$api/process/run" -d "$(jq -nc --arg c "$1" '
 [ "$(run "curl -sS -m 30 -o /dev/null -w '%{http_code}' https://pypi.org/simple/" | jq -r .stdout)" = 200 ] && pass "internet through the egress proxy"
 run "echo persisted > /workspace/k8s.txt" >/dev/null
 
-curl -fsS -H "$A" -X POST "$M/v1/sandboxes/$id/pause" | jq -e '.state=="paused"' >/dev/null && pass "paused"
+curl -fsS -H "$A" -X POST "$M/v1/sandboxes/$id/pause" | jq -e '.state=="hibernated" and .pause_keeps_memory==false' >/dev/null && pass "paused (hibernated: pod deleted, memory not kept)"
 for _ in $(seq 1 30); do kubectl -n sandboxes get pod "sandbox-$id" >/dev/null 2>&1 || break; sleep 1; done
 kubectl -n sandboxes get pod "sandbox-$id" >/dev/null 2>&1 && fail "pod still there after pause" || pass "pause deleted the pod, kept the PVC"
 [ "$(run 'cat /workspace/k8s.txt' | jq -r .stdout)" = persisted ] && pass "first request resumed it; workspace survived"

@@ -121,14 +121,14 @@ func TestK8sBackendLifecycle(t *testing.T) {
 	}
 
 	// Pause deletes the pod and keeps the workspace; resume recreates it.
-	if sb, err = m.Pause(ctx, sb.ID); err != nil || sb.State != "paused" {
+	if sb, err = m.Pause(ctx, sb.ID); err != nil || sb.State != "hibernated" || sb.PauseKeepsMemory {
 		t.Fatalf("pause: %v %+v", err, sb)
 	}
 	if fk.count("pods") != 0 || fk.count("persistentvolumeclaims") != 1 {
 		t.Fatal("pause should delete only the pod")
 	}
 	list, _ := m.List(ctx)
-	if len(list) != 1 || list[0].State != "paused" || list[0].Metadata["task"] != "t1" {
+	if len(list) != 1 || list[0].State != "hibernated" || list[0].Metadata["task"] != "t1" {
 		t.Fatalf("list while paused: %+v", list)
 	}
 	if sb, err = m.Ensure(ctx, sb.ID); err != nil || sb.State != "running" {

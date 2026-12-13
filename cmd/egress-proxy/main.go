@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/h-yu-u/sandbox-agent/internal/egress"
+	"github.com/h-yu-u/sandbox-agent/internal/metrics"
 )
 
 func env(key, def string) string {
@@ -49,6 +50,7 @@ func main() {
 	allowNets := flag.String("allow-nets", os.Getenv("EGRESS_ALLOW_NETS"), "private CIDRs sandboxes may still reach (normally empty)")
 	ratePS := flag.Float64("rate", 20, "new connections/requests per second per sandbox")
 	burst := flag.Int("burst", 100, "rate limit burst")
+	metricsAddr := flag.String("metrics-addr", env("METRICS_ADDR", ""), "serve Prometheus /metrics on this address (empty: off); keep it off public interfaces")
 	flag.Parse()
 
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
@@ -85,6 +87,7 @@ func main() {
 
 	srv := &http.Server{Addr: *addr, Handler: egress.New(cfg), ReadHeaderTimeout: 30 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	metrics.Serve(ctx, *metricsAddr, log)
 	defer stop()
 	go func() {
 		<-ctx.Done()

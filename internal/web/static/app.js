@@ -155,7 +155,7 @@ async function listView() {
         h("td", { class: "muted" }, Object.entries(s.metadata || {}).map(([k, v]) => `${k}=${v}`).join(" ")),
         h("td", { class: "muted" }, new Date(s.created_at).toLocaleString()),
         h("td", {}, h("div", { class: "row" },
-          s.state === "paused" ? act("恢复", () => api("POST", `/v1/sandboxes/${s.id}/resume`, {}))
+          ["paused", "hibernated", "stopped"].includes(s.state) ? act("恢复", () => api("POST", `/v1/sandboxes/${s.id}/resume`, {}))
             : s.state === "running" ? act("暂停", () => api("POST", `/v1/sandboxes/${s.id}/pause`, {})) : null,
           act("删除", async () => { if (confirm(`删除沙箱 ${s.id} 和它的工作区？`)) await api("DELETE", `/v1/sandboxes/${s.id}`); }, "danger"))));
     }));

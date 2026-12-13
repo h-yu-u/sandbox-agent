@@ -16,9 +16,11 @@ type Backend interface {
 	// workspace, also when the workload is already gone.
 	Delete(ctx context.Context, id string, keepWorkspace bool) error
 	// Pause stops the sandbox using as little as possible; Resume brings
-	// it back. Docker freezes processes (memory kept); Kubernetes deletes
-	// the pod and keeps the workspace volume.
+	// it back. Docker freezes processes (memory kept, state "paused");
+	// Kubernetes deletes the pod and keeps the workspace volume (state
+	// "hibernated"). PauseKeepsMemory says which.
 	Pause(ctx context.Context, id string) error
+	PauseKeepsMemory() bool
 	Resume(ctx context.Context, id string) error
 }
 

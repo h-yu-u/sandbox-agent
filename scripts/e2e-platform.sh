@@ -48,4 +48,10 @@ curl -fsS -H "$K" "$CP/v1/usage" | jq -e '.sandbox_seconds>0' >/dev/null && pass
 curl -fsS -H "$K" -X DELETE "$CP/v1/sandboxes/$id" >/dev/null && pass "deleted"
 [ "$(curl -s -o /dev/null -w '%{http_code}' -H "$T" "$api/health")" = 404 ] && pass "gateway route removed"
 trap - EXIT
+# Prometheus metrics (compose default addresses).
+if m=$(curl -fsS "${CONTROLPLANE_METRICS:-http://127.0.0.1:9101}/metrics" 2>/dev/null); then
+  echo "$m" | grep -c '^sandbox_create_duration_seconds_count{outcome="ok"} [1-9]' >/dev/null && pass "control plane metrics: create latency" || { echo "FAIL control plane metrics"; exit 1; }
+  curl -fsS "${GATEWAY_METRICS:-http://127.0.0.1:9102}/metrics" | grep -c '^sandbox_wake_duration_seconds_count{outcome="ok"} [1-9]' >/dev/null && pass "gateway metrics: wake latency" || { echo "FAIL gateway metrics"; exit 1; }
+  curl -fsS "${NODE_METRICS:-http://127.0.0.1:9103}/metrics" | grep -c '^sandbox_resume_duration_seconds_count{from="paused"} [1-9]' >/dev/null && pass "node metrics: resume latency" || { echo "FAIL node metrics"; exit 1; }
+fi
 echo "platform e2e passed"

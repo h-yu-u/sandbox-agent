@@ -18,6 +18,7 @@ import (
 
 	"github.com/h-yu-u/sandbox-agent/internal/accesstoken"
 	"github.com/h-yu-u/sandbox-agent/internal/manager"
+	"github.com/h-yu-u/sandbox-agent/internal/metrics"
 	"github.com/h-yu-u/sandbox-agent/internal/routes"
 )
 
@@ -284,11 +285,13 @@ func (s *Service) Create(ctx context.Context, a Actor, req CreateRequest) (Sandb
 	}
 	_ = s.routes.Put(ctx, routes.Route{SandboxID: sb.ID, OrgID: sb.OrgID, NodeURL: node.URL, State: "creating"})
 
+	start := time.Now()
 	created, err := s.nodes.create(ctx, node.URL, nodeCreateRequest{
 		ID: sb.ID, Image: image, Runtime: runtime, MemoryMB: mem, CPUs: cpus, Env: env,
 		Metadata: map[string]string{"org": sb.OrgID},
 	})
 	if err != nil {
+		metrics.Since(metrics.SandboxCreate.WithLabelValues("error"), start)
 		bg := context.WithoutCancel(ctx)
 		_ = s.store.SetSandboxState(bg, sb.ID, "failed", "", err.Error())
 		_ = s.store.MarkDeleted(bg, sb.ID, "failed")
@@ -297,6 +300,7 @@ func (s *Service) Create(ctx context.Context, a Actor, req CreateRequest) (Sandb
 		s.audit(bg, a, "sandbox.create_failed", sb.ID, map[string]any{"node": node.Name, "error": err.Error()})
 		return sb, &apiErr{http.StatusBadGateway, "could not start sandbox: " + err.Error()}
 	}
+	metrics.Since(metrics.SandboxCreate.WithLabelValues("ok"), start)
 	if err := s.store.SetSandboxCreated(ctx, sb.ID, created.Image, created.Runtime); err != nil {
 		return sb, err
 	}
@@ -396,6 +400,13 @@ func (s *Service) Keepalive(ctx context.Context, orgID, id string) (SandboxRecor
 	return s.store.GetSandbox(ctx, orgID, id)
 }
 
+// isPaused: a state a sandbox can be resumed from. "paused" keeps memory
+// (Docker freeze), "hibernated" only the disk (Kubernetes), "stopped" is a
+// container that exited.
+func isPaused(state string) bool {
+	return state == "paused" || state == "hibernated" || state == "stopped"
+}
+
 // Wake is called by the gateway when traffic arrives for a paused sandbox.
 func (s *Service) Wake(ctx context.Context, id string) error {
 	sb, err := s.store.GetSandbox(ctx, "", id)
@@ -405,7 +416,7 @@ func (s *Service) Wake(ctx context.Context, id string) error {
 	if sb.State == "running" {
 		return nil
 	}
-	if sb.State != "paused" && sb.State != "stopped" {
+	if !isPaused(sb.State) {
 		return &apiErr{http.StatusConflict, "sandbox is " + sb.State}
 	}
 	_, err = s.transition(ctx, Actor{OrgID: sb.OrgID, ID: "gateway"}, "", id, "resume")
@@ -451,11 +462,12 @@ func (s *Service) Heartbeat(ctx context.Context, st manager.NodeStatus) error {
 	reported := map[string]string{}
 	for _, sb := range st.Sandboxes {
 		reported[sb.ID] = sb.State
-		if sb.State == "running" || sb.State == "paused" || sb.State == "starting" {
+		if sb.State == "running" || sb.State == "starting" || isPaused(sb.State) {
 			running++
 		}
 	}
-	if err := s.store.UpsertNode(ctx, Node{Name: st.Name, URL: st.URL, Capacity: st.Capacity, Running: running, Runtimes: st.Runtimes}); err != nil {
+	keeps := st.PauseKeepsMemory == nil || *st.PauseKeepsMemory // older nodes: Docker
+	if err := s.store.UpsertNode(ctx, Node{Name: st.Name, URL: st.URL, Capacity: st.Capacity, Running: running, Runtimes: st.Runtimes, PauseKeepsMemory: keeps}); err != nil {
 		return err
 	}
 	return s.reconcile(ctx, st.Name, reported)
@@ -550,7 +562,55 @@ func (s *Service) Reap(ctx context.Context) {
 		}
 		if err != nil {
 			s.log.Warn("reap", "id", sb.ID, "err", err)
+		} else {
+			metrics.Reaped.WithLabelValues(sb.OnIdle).Inc()
 		}
+	}
+}
+
+// RunStats refreshes the sandbox and node gauges every interval.
+func (s *Service) RunStats(ctx context.Context, every time.Duration) {
+	t := time.NewTicker(every)
+	defer t.Stop()
+	for {
+		s.refreshStats(ctx)
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+func (s *Service) refreshStats(ctx context.Context) {
+	byState, err := s.store.CountByState(ctx)
+	if err != nil {
+		s.log.Warn("stats", "err", err)
+		return
+	}
+	metrics.Sandboxes.Reset()
+	for st, n := range byState {
+		metrics.Sandboxes.WithLabelValues(st).Set(float64(n))
+	}
+	nodes, err := s.store.ListNodes(ctx)
+	if err != nil {
+		return
+	}
+	load, err := s.store.NodeLoad(ctx)
+	if err != nil {
+		return
+	}
+	metrics.NodeCapacity.Reset()
+	metrics.NodeSandboxes.Reset()
+	metrics.NodeOnline.Reset()
+	for _, n := range nodes {
+		metrics.NodeCapacity.WithLabelValues(n.Name).Set(float64(n.Capacity))
+		metrics.NodeSandboxes.WithLabelValues(n.Name).Set(float64(load[n.Name]))
+		online := 0.0
+		if n.Online {
+			online = 1
+		}
+		metrics.NodeOnline.WithLabelValues(n.Name).Set(online)
 	}
 }
 
