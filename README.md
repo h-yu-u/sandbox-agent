@@ -37,6 +37,7 @@
 | `cmd/gateway`, `internal/gateway` | 网关：按子域名路由到沙箱和预览，校验访问令牌，暂停时自动唤醒 |
 | `internal/accesstoken`, `internal/routes` | 访问令牌签名、控制面与网关之间的 Redis 约定 |
 | `cmd/egress-proxy`, `internal/egress` | 出网代理：按组织白名单放行、拦截内网和元数据地址、限速、凭据注入，见 [docs/security.md](docs/security.md) |
+| `internal/metrics` | Prometheus 指标（创建和唤醒耗时、节点水位、出网拦截数、长连接数），见 [docs/metrics.md](docs/metrics.md) |
 | `internal/web` | Web 工作台：沙箱列表、文件树、编辑器、终端（xterm.js）、桌面（noVNC）、端口预览 |
 | `pkg/sandbox` | Go 客户端 |
 | `cmd/sandbox-mcp` | MCP Server（stdio / Streamable HTTP），见 [docs/mcp.md](docs/mcp.md) |

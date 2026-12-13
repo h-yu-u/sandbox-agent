@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/time/rate"
+
+	"github.com/h-yu-u/sandbox-agent/internal/metrics"
 )
 
 // Config configures a Proxy.
@@ -166,6 +168,7 @@ func (p *Proxy) audit(e Event) {
 }
 
 func (p *Proxy) deny(w http.ResponseWriter, id, host, why string) {
+	metrics.EgressRequests.WithLabelValues("denied").Inc()
 	p.audit(Event{SandboxID: id, Action: "egress.denied", Host: host, Detail: why})
 	http.Error(w, "egress denied: "+why, http.StatusForbidden)
 }
@@ -209,6 +212,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !p.limiter(id).Allow() {
+		metrics.EgressRequests.WithLabelValues("rate_limited").Inc()
 		http.Error(w, "egress rate limit exceeded", http.StatusTooManyRequests)
 		return
 	}
@@ -258,6 +262,9 @@ func (p *Proxy) connect(w http.ResponseWriter, r *http.Request, id string, pol *
 		upstream.Close()
 		return
 	}
+	metrics.EgressRequests.WithLabelValues("allowed").Inc()
+	metrics.EgressTunnels.Inc()
+	defer metrics.EgressTunnels.Dec()
 	_, _ = client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n"))
 	if n := buf.Reader.Buffered(); n > 0 {
 		b, _ := buf.Reader.Peek(n)
@@ -311,7 +318,11 @@ func (p *Proxy) forward(w http.ResponseWriter, r *http.Request, id string, pol *
 			return
 		}
 		target = u
+		metrics.EgressRequests.WithLabelValues("credential").Inc()
 		p.audit(Event{SandboxID: id, Action: "egress.credential", Host: u.Host, Detail: cred.Name + " " + r.Method + " " + r.URL.Path})
+	}
+	if cred == nil {
+		metrics.EgressRequests.WithLabelValues("allowed").Inc()
 	}
 	rp := &httputil.ReverseProxy{
 		Transport: p.transport,

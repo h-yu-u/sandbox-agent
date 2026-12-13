@@ -16,6 +16,8 @@ type NodeStatus struct {
 	Capacity  int             `json:"capacity"`
 	Runtimes  []string        `json:"runtimes"`
 	Sandboxes []SandboxStatus `json:"sandboxes"`
+	// PauseKeepsMemory is nil from nodes older than this field (Docker).
+	PauseKeepsMemory *bool `json:"pause_keeps_memory,omitempty"`
 }
 
 // SandboxStatus is one sandbox in a heartbeat.
@@ -42,6 +44,8 @@ func (m *Manager) Status(ctx context.Context, hb HeartbeatConfig) (NodeStatus, e
 	}
 	st := NodeStatus{Name: hb.Name, URL: hb.AdvertiseURL, Capacity: hb.Capacity, Runtimes: m.cfg.AllowRuntimes,
 		Sandboxes: make([]SandboxStatus, 0, len(sbs))}
+	keeps := m.b.PauseKeepsMemory()
+	st.PauseKeepsMemory = &keeps
 	for _, sb := range sbs {
 		st.Sandboxes = append(st.Sandboxes, SandboxStatus{ID: sb.ID, State: sb.State})
 	}

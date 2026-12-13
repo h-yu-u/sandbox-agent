@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/h-yu-u/sandbox-agent/internal/controlplane"
+	"github.com/h-yu-u/sandbox-agent/internal/metrics"
 	"github.com/h-yu-u/sandbox-agent/internal/routes"
 )
 
@@ -37,6 +38,7 @@ func main() {
 	flag.StringVar(&cfg.OnIdle, "on-idle", env("ON_IDLE", "pause"), "pause or delete idle sandboxes")
 	flag.DurationVar(&cfg.TokenTTL, "token-ttl", time.Hour, "access token lifetime")
 	egressAllow := flag.String("default-egress-allow", env("DEFAULT_EGRESS_ALLOW", "*"), "comma-separated hosts sandboxes may reach by default (*.host for subdomains, * for any public host, empty for none)")
+	metricsAddr := flag.String("metrics-addr", env("METRICS_ADDR", ""), "serve Prometheus /metrics on this address (empty: off); keep it off public interfaces")
 	flag.Parse()
 	cfg.DefaultEgressAllow = []string{}
 	for _, h := range strings.Split(*egressAllow, ",") {
@@ -94,7 +96,9 @@ func main() {
 
 	api := controlplane.NewServer(svc)
 	api.Extra = webHandler()
-	srv := &http.Server{Addr: *addr, Handler: api, ReadHeaderTimeout: 10 * time.Second}
+	metrics.Serve(ctx, *metricsAddr, log)
+	go svc.RunStats(ctx, 15*time.Second)
+	srv := &http.Server{Addr: *addr, Handler: metrics.Instrument("controlplane", api), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

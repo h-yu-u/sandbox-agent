@@ -10,7 +10,7 @@
 | PVC `sandbox-{id}-workspace` | `/workspace`，暂停时保留 |
 | Pod `sandbox-{id}` | 沙箱本身。`runtimeClassName` 来自 `K8S_RUNTIME_CLASSES`（默认 `runsc=gvisor`）；不挂载 ServiceAccount token；token 通过 `secretKeyRef` 注入，不出现在 Pod spec 里；只保留 Docker 后端同样的几个 capability |
 
-暂停：Kubernetes 不能冻结 Pod，所以暂停就是删掉 Pod、保留 PVC 和 Secret，状态显示为 `paused`。之后的第一个请求会重建 Pod（冷启动，进程不保留，文件都在）。和 Docker 后端的区别是：Docker 暂停后内存和进程都保留，恢复约 50 ms；Kubernetes 恢复要重新调度 Pod 并启动桌面和浏览器，通常需要几秒。
+暂停：Kubernetes 不能冻结 Pod，所以暂停就是删掉 Pod、保留 PVC 和 Secret，状态显示为 `hibernated`（Docker 后端是 `paused`），沙箱和节点信息里的 `pause_keeps_memory` 为 `false`，调用方可以据此知道 dev server 不会保留。之后的第一个请求会重建 Pod（冷启动，进程不保留，文件都在）。和 Docker 后端的区别是：Docker 暂停后内存和进程都保留，恢复约 50 ms；Kubernetes 恢复要重新调度 Pod 并启动桌面和浏览器，通常需要几秒。
 
 部署（manager、出网代理、NetworkPolicy、RBAC）：
 

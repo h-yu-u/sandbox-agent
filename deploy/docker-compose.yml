@@ -51,6 +51,7 @@ services:
     network_mode: host
     entrypoint: ["/usr/local/bin/controlplane"]
     environment:
+      METRICS_ADDR: ${CONTROLPLANE_METRICS_ADDR:-127.0.0.1:9101}
       <<: *secrets
       ADMIN_API_KEY: ${ADMIN_API_KEY:?run deploy/gen-secrets.sh}
       CREDENTIALS_KEYS: ${CREDENTIALS_KEYS:-}
@@ -70,6 +71,7 @@ services:
     network_mode: host
     entrypoint: ["/usr/local/bin/gateway"]
     environment:
+      METRICS_ADDR: ${GATEWAY_METRICS_ADDR:-127.0.0.1:9102}
       <<: *secrets
       REDIS_URL: redis://127.0.0.1:6379/0
       GATEWAY_ADDR: ${GATEWAY_ADDR:-:8000}
@@ -89,6 +91,7 @@ services:
     entrypoint: ["/usr/local/bin/sandbox-manager"]
     user: root # to use the Docker socket
     environment:
+      METRICS_ADDR: ${NODE_METRICS_ADDR:-127.0.0.1:9103}
       <<: *secrets
       MANAGER_ADDR: 127.0.0.1:8081
       CONTROLPLANE_URL: http://127.0.0.1:8080
@@ -108,6 +111,7 @@ services:
     image: ${SERVER_IMAGE:-sandbox-agent/server:dev}
     entrypoint: ["/usr/local/bin/egress-proxy"]
     environment:
+      METRICS_ADDR: ":9104" # on the egress container's own address, not published
       INTERNAL_SECRET: ${INTERNAL_SECRET}
       CONTROLPLANE_URL: http://host.docker.internal:${CONTROLPLANE_PORT:-8080}
       EGRESS_ALLOW_NETS: ${EGRESS_ALLOW_NETS:-} # private CIDRs sandboxes may reach (normally none)

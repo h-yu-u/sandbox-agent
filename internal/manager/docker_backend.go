@@ -21,6 +21,9 @@ type dockerBackend struct {
 
 func (b *dockerBackend) Name() string { return "docker" }
 
+// PauseKeepsMemory: yes, docker pause freezes the processes.
+func (b *dockerBackend) PauseKeepsMemory() bool { return true }
+
 func (b *dockerBackend) Check(ctx context.Context) error {
 	runtimes, err := b.d.Info(ctx)
 	if err != nil {

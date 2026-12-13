@@ -77,14 +77,23 @@ Auth: `Authorization: Bearer $MANAGER_API_KEY`.
 | --- | --- | --- |
 | POST | `/v1/sandboxes` | `{image, runtime, memory_mb, cpus, idle_timeout_s, on_idle: pause|delete, env, metadata}` (all optional) → sandbox with `token`, `api_url`, `vnc_url`, `ide_url`, `preview_url` |
 | GET | `/v1/sandboxes` | List |
-| GET | `/v1/sandboxes/{id}` | `state`: running, paused, stopped |
+| GET | `/v1/sandboxes/{id}` | `state`: running, paused, hibernated, stopped. `pause_keeps_memory` says what pause does on this backend (see below) |
 | POST | `/v1/sandboxes/{id}/pause` · `/resume` · `/keepalive` | |
 | DELETE | `/v1/sandboxes/{id}?keep_workspace=1` | Workspace volume removed unless kept |
 | * | `/v1/sandboxes/{id}/api/*` | Proxy to sandboxd. With the manager key the sandbox token is injected; otherwise the sandbox token is required. Paused sandboxes resume automatically |
 | * | Host `{port}-{id}.<preview-domain>` | Preview of a dev server; needs `?token=` once unless `--public-previews` |
 
 Idle sandboxes (no proxied request for `idle_timeout_s`, default 15 min, and no open
-terminal/stream) are paused (`docker pause`) or deleted.
+terminal/stream) are paused or deleted.
+
+What pause keeps depends on the backend, and `pause_keeps_memory` on every sandbox says which:
+
+| Backend | State after pause | `pause_keeps_memory` | Kept | Resume |
+| --- | --- | --- | --- | --- |
+| Docker | `paused` | `true` | processes, memory, dev servers, browser tabs, `/workspace` | ~50 ms |
+| Kubernetes | `hibernated` | `false` | `/workspace` only (the pod is deleted) | cold start, a few seconds; dev servers must be restarted |
+
+Both resume on `POST /resume` or on the first request.
 
 Manager flags (or env): `--image` (`SANDBOX_IMAGE`), `--runtime` (`SANDBOX_RUNTIME`, default
 `runsc`), `--allow-runtimes`, `--bind-host`, `--network`, `--memory-mb`, `--cpus`,

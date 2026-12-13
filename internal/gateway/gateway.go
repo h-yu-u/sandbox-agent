@@ -28,6 +28,7 @@ import (
 	"golang.org/x/sync/singleflight"
 
 	"github.com/h-yu-u/sandbox-agent/internal/accesstoken"
+	"github.com/h-yu-u/sandbox-agent/internal/metrics"
 	"github.com/h-yu-u/sandbox-agent/internal/routes"
 )
 
@@ -143,18 +144,35 @@ func validID(id string) bool {
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	start := time.Now()
+	sw := &metrics.StatusWriter{ResponseWriter: w, Status: http.StatusOK}
+	kind := g.serve(sw, r)
+	code := metrics.Code(sw.Status)
+	metrics.GatewayRequests.WithLabelValues(kind, code).Inc()
+	if kind != "stream" {
+		metrics.HTTPRequests.WithLabelValues("gateway", code).Observe(time.Since(start).Seconds())
+	}
+}
+
+// serve handles a request and says what it was: api, preview, stream, app
+// or other.
+func (g *Gateway) serve(w http.ResponseWriter, r *http.Request) string {
 	port, id, ok := g.parseHost(r.Host)
 	if !ok {
 		if g.isAppHost(r.Host) {
 			g.app.ServeHTTP(w, r)
-			return
+			return "app"
 		}
 		if r.URL.Path == "/healthz" {
 			w.Write([]byte("ok"))
-			return
+			return "other"
 		}
 		http.Error(w, "unknown host", http.StatusNotFound)
-		return
+		return "other"
+	}
+	kind := "api"
+	if port != "" {
+		kind = "preview"
 	}
 	preview := port != ""
 	if !preview {
@@ -168,14 +186,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Access-Token")
 			w.Header().Set("Access-Control-Max-Age", "600")
 			w.WriteHeader(http.StatusNoContent)
-			return
+			return kind
 		}
 	}
 
 	claims, fromQuery, err := g.authenticate(r, id)
 	if err != nil && !(preview && g.cfg.PublicPreviews) {
 		g.deny(w, r, preview, err)
-		return
+		return kind
 	}
 	if fromQuery {
 		http.SetCookie(w, &http.Cookie{Name: cookieName, Value: r.URL.Query().Get("access_token"), Path: "/",
@@ -192,10 +210,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.log.Warn("route", "id", id, "err", err)
 			http.Error(w, "sandbox unavailable: "+err.Error(), http.StatusBadGateway)
 		}
-		return
+		return kind
 	}
 	g.touch(id)
 	if isLongLived(r) {
+		kind = "stream"
+		metrics.GatewayStreams.Inc()
+		defer metrics.GatewayStreams.Dec()
 		stop := g.keepTouching(id)
 		defer stop()
 	}
@@ -210,6 +231,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			g.log.Warn("audit", "err", err)
 		}
 	}
+	return kind
 }
 
 // authenticate finds and verifies an access token for sandbox id.
@@ -262,12 +284,13 @@ func (g *Gateway) route(ctx context.Context, id string) (routes.Route, error) {
 		return rt, nil
 	case "creating":
 		return rt, errors.New("sandbox is still starting")
-	case "paused", "stopped":
+	case "paused", "hibernated", "stopped":
 	default:
 		return rt, fmt.Errorf("sandbox is %s", rt.State)
 	}
 	// One wake call per sandbox per gateway at a time; the others wait for
 	// it. The call outlives the request that started it.
+	start := time.Now()
 	v, err, _ := g.waking.Do(id, func() (any, error) {
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 		defer cancel()
@@ -288,8 +311,10 @@ func (g *Gateway) route(ctx context.Context, id string) (routes.Route, error) {
 		return g.routes.Get(ctx, id)
 	})
 	if err != nil {
+		metrics.Since(metrics.Wake.WithLabelValues("error"), start)
 		return rt, err
 	}
+	metrics.Since(metrics.Wake.WithLabelValues("ok"), start)
 	return v.(routes.Route), nil
 }
 

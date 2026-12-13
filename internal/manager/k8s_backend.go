@@ -73,6 +73,9 @@ func pvcName(id string) string    { return "sandbox-" + id + "-workspace" }
 
 func (b *k8sBackend) Name() string { return "kubernetes" }
 
+// PauseKeepsMemory: no. Kubernetes cannot freeze a pod, so pause deletes it.
+func (b *k8sBackend) PauseKeepsMemory() bool { return false }
+
 func (b *k8sBackend) path(resource, name string, sel map[string]string) string {
 	return kube.Path(b.kcfg.Namespace, resource, name, sel)
 }
@@ -205,14 +208,14 @@ func (b *k8sBackend) spec(ctx context.Context, id string) (storedSpec, error) {
 
 func (b *k8sBackend) toSandbox(st storedSpec, pod *kube.Pod) *Sandbox {
 	sb := &Sandbox{ID: st.ID, Image: st.Image, Runtime: st.Runtime, CreatedAt: st.CreatedAt, IdleTimeout: st.IdleTimeout,
-		OnIdle: st.OnIdle, Metadata: st.Metadata, Token: st.Token, State: "paused"}
+		OnIdle: st.OnIdle, Metadata: st.Metadata, Token: st.Token, State: "hibernated"}
 	if pod == nil {
-		return sb // no pod: paused (workspace kept)
+		return sb // no pod: hibernated (workspace kept, processes gone)
 	}
 	sb.ref = pod.Metadata.Name
 	switch {
 	case pod.Metadata.DeletionTimestamp != nil:
-		sb.State = "paused"
+		sb.State = "hibernated"
 	case pod.Status.Phase == "Running" && pod.Ready():
 		sb.State = "running"
 	case pod.Status.Phase == "Pending" || pod.Status.Phase == "Running":

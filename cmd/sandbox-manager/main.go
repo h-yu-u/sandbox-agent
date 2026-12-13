@@ -19,6 +19,7 @@ import (
 	"github.com/h-yu-u/sandbox-agent/internal/docker"
 	"github.com/h-yu-u/sandbox-agent/internal/kube"
 	"github.com/h-yu-u/sandbox-agent/internal/manager"
+	"github.com/h-yu-u/sandbox-agent/internal/metrics"
 )
 
 func env(key, def string) string {
@@ -68,6 +69,7 @@ func main() {
 	flag.StringVar(&kcfg.WorkspaceSize, "k8s-workspace-size", env("K8S_WORKSPACE_SIZE", "10Gi"), "workspace volume size")
 	flag.StringVar(&kcfg.PullPolicy, "k8s-pull-policy", env("K8S_PULL_POLICY", "IfNotPresent"), "image pull policy")
 	flag.StringVar(&cfg.EgressProxy, "egress-proxy", env("SANDBOX_EGRESS_PROXY", ""), "egress proxy URL as sandboxes see it, e.g. http://egress:3128 (requires --network to be an internal Docker network)")
+	metricsAddr := flag.String("metrics-addr", env("METRICS_ADDR", ""), "serve Prometheus /metrics on this address (empty: off); keep it off public interfaces")
 	flag.Parse()
 
 	cfg.MemoryMB = int64(*mem)
@@ -158,7 +160,8 @@ func main() {
 		log.Info("running as node", "name", hb.Name, "controlplane", hb.ControlPlaneURL, "advertise", hb.AdvertiseURL)
 	}
 
-	srv := &http.Server{Addr: *addr, Handler: manager.NewServer(m, hcfg), ReadHeaderTimeout: 10 * time.Second}
+	metrics.Serve(ctx, *metricsAddr, slog.Default())
+	srv := &http.Server{Addr: *addr, Handler: metrics.Instrument("manager", manager.NewServer(m, hcfg)), ReadHeaderTimeout: 10 * time.Second}
 	go func() {
 		<-ctx.Done()
 		sctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
