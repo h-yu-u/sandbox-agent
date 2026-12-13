@@ -32,7 +32,8 @@ export function buildPromptWithContext(prompt: string, targetUrl?: string): stri
   const trimmed = prompt.trim();
   const cleanUrl = (targetUrl ?? '').trim();
   if (!cleanUrl || trimmed.includes(cleanUrl)) {
-    return trimmed;
+    // A prompt that starts with "-" would be parsed as a CLI flag by the harness.
+    return trimmed.startsWith('-') ? `任务要求：${trimmed}` : trimmed;
   }
   return `目标测试地址：${cleanUrl}\n\n任务要求：${trimmed}`;
 }

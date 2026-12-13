@@ -48,16 +48,68 @@ async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, u
   return parsed as Record<string, unknown>;
 }
 
-function guessContentType(relPath: string, fallback: string): string {
+// Only images are rendered inline. Anything else an agent wrote (HTML, SVG,
+// scripts) is served as a download so it can never run on the BFF's origin.
+const INLINE_IMAGE_TYPES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+};
+
+export function artifactResponseHeaders(relPath: string): Record<string, string> {
   const lower = relPath.toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
-  if (lower.endsWith('.md') || lower.endsWith('.txt') || lower.endsWith('.ts') || lower.endsWith('.js')) {
-    return 'text/plain; charset=utf-8';
+  const ext = lower.slice(lower.lastIndexOf('.'));
+  const headers: Record<string, string> = {
+    'Cache-Control': 'no-cache',
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+  };
+  const image = lower.includes('.') ? INLINE_IMAGE_TYPES[ext] : undefined;
+  if (image) {
+    headers['Content-Type'] = image;
+  } else {
+    const name = relPath.split('/').pop() ?? 'artifact';
+    headers['Content-Type'] = 'application/octet-stream';
+    headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(name)}`;
   }
-  return fallback;
+  return headers;
+}
+
+/**
+ * Refuses requests that do not come from the QA Studio UI: a Host header
+ * outside the allowlist (DNS rebinding), an Origin outside the allowlist
+ * (another site in the user's browser), a state-changing request that is not
+ * JSON (a cross-site form post), or a missing token when one is configured.
+ * Returns an error message, or null when the request may proceed.
+ */
+export function checkRequestAccess(
+  cfg: Pick<AppConfig, 'accessToken' | 'allowedOrigins' | 'allowedHosts'>,
+  req: Pick<http.IncomingMessage, 'method' | 'headers'>,
+): string | null {
+  const host = (req.headers.host ?? '').toLowerCase();
+  if (!cfg.allowedHosts.includes(host)) return 'Host not allowed';
+  const origin = req.headers.origin;
+  if (origin !== undefined && !cfg.allowedOrigins.includes(origin)) return 'Origin not allowed';
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (origin === undefined && fetchSite === 'cross-site') return 'Cross-site request refused';
+  const method = req.method ?? 'GET';
+  if (method !== 'GET' && method !== 'HEAD') {
+    const ct = String(req.headers['content-type'] ?? '');
+    const hasBody = req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0';
+    if ((hasBody || req.headers['transfer-encoding']) && !ct.toLowerCase().startsWith('application/json')) {
+      return 'Content-Type must be application/json';
+    }
+  }
+  if (cfg.accessToken) {
+    const auth = String(req.headers.authorization ?? '');
+    const expected = `Bearer ${cfg.accessToken}`;
+    const a = Buffer.from(auth);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return 'Unauthorized';
+  }
+  return null;
 }
 
 function writeSse(res: http.ServerResponse, event: StreamEvent): void {
@@ -85,6 +137,15 @@ export function createQaServer(
   store: SessionStore,
 ): http.Server {
   const activeAbort = new Map<string, AbortController>();
+  // Sessions with a chat between its 409 check and its end. Claimed
+  // synchronously, before any await, so two requests cannot both start a run.
+  const busy = new Set<string>();
+
+  // Saves the session unless it was deleted meanwhile (a DELETE during a run
+  // must not be undone by the run's own cleanup).
+  function saveIfLive(session: QaSession): void {
+    if (store.get(session.id) === session) store.set(session);
+  }
 
   async function refreshReportAndArtifacts(session: QaSession): Promise<{
     report: QaReport | null;
@@ -114,21 +175,21 @@ export function createQaServer(
     }
     session.report = report;
     session.artifacts = artifacts;
-    store.set(session);
+    saveIfLive(session);
     return { report, artifacts };
   }
 
-  return http.createServer(async (req, res) => {
+  const server = http.createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const urlObj = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
     const pathname = urlObj.pathname;
 
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
-    if (method === 'OPTIONS') {
-      res.writeHead(204);
-      res.end();
+    // No CORS headers: the UI reaches the BFF same-origin through vite's proxy,
+    // so the browser keeps every other site from reading responses.
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    const denied = method === 'OPTIONS' ? 'CORS is not enabled' : checkRequestAccess(cfg, req);
+    if (denied) {
+      sendError(res, 403, denied);
       return;
     }
 
@@ -257,10 +318,7 @@ export function createQaServer(
           sendError(res, 404, 'Artifact not found');
           return;
         }
-        res.writeHead(200, {
-          'Content-Type': guessContentType(safe, file.contentType),
-          'Cache-Control': 'no-cache',
-        });
+        res.writeHead(200, artifactResponseHeaders(safe));
         res.end(file.bytes);
         return;
       }
@@ -283,161 +341,15 @@ export function createQaServer(
       }
 
       if (method === 'POST' && rest === '/chat') {
-        if (session.runningProcessId) {
+        if (session.runningProcessId || busy.has(sessionId)) {
           sendError(res, 409, 'A QA task is already running in this session');
           return;
         }
-        const body = await readJsonBody(req);
-        const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-        if (!rawPrompt) {
-          sendError(res, 400, 'prompt is required');
-          return;
-        }
-        const harness: HarnessKind = VALID_HARNESSES.has(body.harness as HarnessKind)
-          ? (body.harness as HarnessKind)
-          : session.harness;
-        const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : session.model;
-        if (typeof body.targetUrl === 'string') {
-          session.targetUrl = body.targetUrl.trim();
-        }
-        session.harness = harness;
-        session.model = model;
-
-        const now = new Date().toISOString();
-        const userMsg: ChatMessage = {
-          id: `msg_${crypto.randomBytes(5).toString('hex')}`,
-          role: 'user',
-          content: rawPrompt,
-          harness,
-          model,
-          status: 'done',
-          steps: [],
-          createdAt: now,
-        };
-        const assistantMsg: ChatMessage = {
-          id: `msg_${crypto.randomBytes(5).toString('hex')}`,
-          role: 'assistant',
-          content: '',
-          harness,
-          model,
-          status: 'streaming',
-          steps: [],
-          createdAt: now,
-        };
-        session.messages.push(userMsg, assistantMsg);
-
-        const promptForHarness = buildPromptWithContext(rawPrompt, session.targetUrl);
-        const cmd = buildHarnessCommand({
-          harness,
-          prompt: promptForHarness,
-          model,
-          harnessSessionId: session.harnessSessions[harness],
-        });
-
-        const proc = await sandbox.startProcess(session.sandboxId, cmd, `qa-${harness}`);
-        session.runningProcessId = proc.id;
-        store.set(session);
-
-        res.writeHead(200, {
-          'Content-Type': 'text/event-stream; charset=utf-8',
-          'Cache-Control': 'no-cache, no-transform',
-          Connection: 'keep-alive',
-        });
-        writeSse(res, { type: 'message_start', messageId: assistantMsg.id, processId: proc.id });
-
-        const controller = new AbortController();
-        activeAbort.set(sessionId, controller);
-        req.on('close', () => {
-          // Keep process running only if stop wasn't requested; detach SSE stream cleanly.
-        });
-
-        let stdoutBuf = '';
-        let stepCounter = 0;
-
-        const handleLine = (line: string): void => {
-          const parsed = parseHarnessJsonLine(harness, line);
-          if (parsed.harnessSessionId && session.harnessSessions[harness] !== parsed.harnessSessionId) {
-            session.harnessSessions[harness] = parsed.harnessSessionId;
-            writeSse(res, {
-              type: 'session',
-              harness,
-              harnessSessionId: parsed.harnessSessionId,
-            });
-          }
-          for (const st of parsed.steps) {
-            stepCounter += 1;
-            const step: TimelineStep = {
-              id: `${assistantMsg.id}_s${stepCounter}`,
-              ...st,
-              timestamp: new Date().toISOString(),
-            };
-            assistantMsg.steps.push(step);
-            writeSse(res, { type: 'step', step });
-          }
-          if (parsed.textDelta) {
-            assistantMsg.content += parsed.textDelta;
-            writeSse(res, { type: 'text', text: parsed.textDelta });
-          }
-          if (parsed.finalText) {
-            assistantMsg.content = parsed.finalText;
-            writeSse(res, { type: 'text', text: parsed.finalText, replace: true });
-          }
-          if (parsed.needHumanReason) {
-            assistantMsg.needHumanReason = parsed.needHumanReason;
-            assistantMsg.status = 'needs_human';
-            writeSse(res, { type: 'need_human', reason: parsed.needHumanReason });
-          }
-          if (parsed.errorMessage) {
-            assistantMsg.status = 'error';
-            writeSse(res, { type: 'error', message: parsed.errorMessage });
-          }
-        };
-
-        let exitCode: number | null = null;
+        busy.add(sessionId);
         try {
-          exitCode = await sandbox.followProcessLogs(
-            session.sandboxId,
-            proc.id,
-            (ev) => {
-              if (ev.type === 'stdout' && ev.data) {
-                stdoutBuf += ev.data;
-                let nl: number;
-                while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
-                  const line = stdoutBuf.slice(0, nl);
-                  stdoutBuf = stdoutBuf.slice(nl + 1);
-                  handleLine(line);
-                }
-              }
-            },
-            controller.signal,
-          );
-          if (stdoutBuf.trim()) {
-            handleLine(stdoutBuf);
-          }
-          if (assistantMsg.status === 'streaming') {
-            assistantMsg.status = exitCode === 0 || exitCode === null ? 'done' : 'error';
-          }
-        } catch (err) {
-          if (controller.signal.aborted) {
-            assistantMsg.status = 'stopped';
-            if (!assistantMsg.content) assistantMsg.content = '任务已手动停止。';
-          } else {
-            assistantMsg.status = 'error';
-            const msg = err instanceof Error ? err.message : String(err);
-            writeSse(res, { type: 'error', message: msg });
-          }
+          await runChat(req, res, session);
         } finally {
-          activeAbort.delete(sessionId);
-          session.runningProcessId = null;
-          const refreshed = await refreshReportAndArtifacts(session);
-          writeSse(res, {
-            type: 'report_ready',
-            report: refreshed.report,
-            artifacts: refreshed.artifacts,
-          });
-          writeSse(res, { type: 'done', exitCode, status: assistantMsg.status });
-          store.set(session);
-          res.end();
+          busy.delete(sessionId);
         }
         return;
       }
@@ -454,4 +366,180 @@ export function createQaServer(
       }
     }
   });
+
+  async function runChat(req: http.IncomingMessage, res: http.ServerResponse, session: QaSession): Promise<void> {
+    const sessionId = session.id;
+    const body = await readJsonBody(req);
+    const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+    if (!rawPrompt) {
+      sendError(res, 400, 'prompt is required');
+      return;
+    }
+    const harness: HarnessKind = VALID_HARNESSES.has(body.harness as HarnessKind)
+      ? (body.harness as HarnessKind)
+      : session.harness;
+    const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : session.model;
+    if (typeof body.targetUrl === 'string') {
+      session.targetUrl = body.targetUrl.trim();
+    }
+    session.harness = harness;
+    session.model = model;
+
+    const now = new Date().toISOString();
+    const userMsg: ChatMessage = {
+      id: `msg_${crypto.randomBytes(5).toString('hex')}`,
+      role: 'user',
+      content: rawPrompt,
+      harness,
+      model,
+      status: 'done',
+      steps: [],
+      createdAt: now,
+    };
+    const assistantMsg: ChatMessage = {
+      id: `msg_${crypto.randomBytes(5).toString('hex')}`,
+      role: 'assistant',
+      content: '',
+      harness,
+      model,
+      status: 'streaming',
+      steps: [],
+      createdAt: now,
+    };
+    session.messages.push(userMsg, assistantMsg);
+
+    const promptForHarness = buildPromptWithContext(rawPrompt, session.targetUrl);
+    const cmd = buildHarnessCommand({
+      harness,
+      prompt: promptForHarness,
+      model,
+      harnessSessionId: session.harnessSessions[harness],
+    });
+
+    // A report left by an earlier run must not be shown as this run's.
+    await sandbox.deleteFile(session.sandboxId, 'report.json').catch(() => undefined);
+    session.report = null;
+
+    let proc: Awaited<ReturnType<SandboxClient['startProcess']>>;
+    try {
+      proc = await sandbox.startProcess(session.sandboxId, cmd, `qa-${harness}`);
+    } catch (err) {
+      assistantMsg.status = 'error';
+      assistantMsg.content = `启动任务失败：${err instanceof Error ? err.message : String(err)}`;
+      saveIfLive(session);
+      throw err;
+    }
+    session.runningProcessId = proc.id;
+    saveIfLive(session);
+
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+    });
+    writeSse(res, { type: 'message_start', messageId: assistantMsg.id, processId: proc.id });
+
+    const controller = new AbortController();
+    activeAbort.set(sessionId, controller);
+    req.on('close', () => {
+      // Keep process running only if stop wasn't requested; detach SSE stream cleanly.
+    });
+
+    let stdoutBuf = '';
+    let stepCounter = 0;
+
+    const handleLine = (line: string): void => {
+      const parsed = parseHarnessJsonLine(harness, line);
+      if (parsed.harnessSessionId && session.harnessSessions[harness] !== parsed.harnessSessionId) {
+        session.harnessSessions[harness] = parsed.harnessSessionId;
+        writeSse(res, {
+          type: 'session',
+          harness,
+          harnessSessionId: parsed.harnessSessionId,
+        });
+      }
+      for (const st of parsed.steps) {
+        stepCounter += 1;
+        const step: TimelineStep = {
+          id: `${assistantMsg.id}_s${stepCounter}`,
+          ...st,
+          timestamp: new Date().toISOString(),
+        };
+        assistantMsg.steps.push(step);
+        writeSse(res, { type: 'step', step });
+      }
+      if (parsed.textDelta) {
+        assistantMsg.content += parsed.textDelta;
+        writeSse(res, { type: 'text', text: parsed.textDelta });
+      }
+      if (parsed.finalText) {
+        assistantMsg.content = parsed.finalText;
+        writeSse(res, { type: 'text', text: parsed.finalText, replace: true });
+      }
+      if (parsed.needHumanReason) {
+        assistantMsg.needHumanReason = parsed.needHumanReason;
+        assistantMsg.status = 'needs_human';
+        writeSse(res, { type: 'need_human', reason: parsed.needHumanReason });
+      }
+      if (parsed.errorMessage) {
+        assistantMsg.status = 'error';
+        writeSse(res, { type: 'error', message: parsed.errorMessage });
+      }
+    };
+
+    let exitCode: number | null = null;
+    try {
+      exitCode = await sandbox.followProcessLogs(
+        session.sandboxId,
+        proc.id,
+        (ev) => {
+          if (ev.type === 'stdout' && ev.data) {
+            stdoutBuf += ev.data;
+            let nl: number;
+            while ((nl = stdoutBuf.indexOf('\n')) >= 0) {
+              const line = stdoutBuf.slice(0, nl);
+              stdoutBuf = stdoutBuf.slice(nl + 1);
+              handleLine(line);
+            }
+          }
+        },
+        controller.signal,
+      );
+      if (stdoutBuf.trim()) {
+        handleLine(stdoutBuf);
+      }
+      if (assistantMsg.status === 'streaming') {
+        assistantMsg.status = exitCode === 0 || exitCode === null ? 'done' : 'error';
+      }
+    } catch (err) {
+      if (controller.signal.aborted) {
+        assistantMsg.status = 'stopped';
+        if (!assistantMsg.content) assistantMsg.content = '任务已手动停止。';
+      } else {
+        assistantMsg.status = 'error';
+        const msg = err instanceof Error ? err.message : String(err);
+        writeSse(res, { type: 'error', message: msg });
+      }
+    } finally {
+      activeAbort.delete(sessionId);
+      session.runningProcessId = null;
+      const refreshed =
+        store.get(sessionId) === session
+          ? await refreshReportAndArtifacts(session).catch(() => ({
+              report: session.report,
+              artifacts: session.artifacts,
+            }))
+          : { report: session.report, artifacts: session.artifacts };
+      writeSse(res, {
+        type: 'report_ready',
+        report: refreshed.report,
+        artifacts: refreshed.artifacts,
+      });
+      writeSse(res, { type: 'done', exitCode, status: assistantMsg.status });
+      saveIfLive(session);
+      res.end();
+    }
+  }
+
+  return server;
 }

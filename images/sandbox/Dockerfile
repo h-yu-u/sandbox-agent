@@ -29,6 +29,8 @@ RUN mkdir -p /out && cp -a /ms-playwright/chromium-*/chrome-linux64 /out/chromiu
 
 FROM ${UBUNTU_IMAGE} AS browser-zip
 ARG CHROMIUM_ZIP_URL=
+# Optional sha256 of the zip; checked when set (recommended for mirrors).
+ARG CHROMIUM_ZIP_SHA256=
 ARG APT_MIRROR=
 ENV DEBIAN_FRONTEND=noninteractive
 COPY images/sandbox/build-net.sh /usr/local/lib/build-net.sh
@@ -40,6 +42,11 @@ RUN --mount=type=secret,id=build_ca,required=false,mode=0444 \
     . /usr/local/lib/build-net.sh && \
     apt-get update && apt-get install -y --no-install-recommends ca-certificates curl unzip && \
     curl -fsSL -o /tmp/chromium.zip "$CHROMIUM_ZIP_URL" && \
+    if [ -n "$CHROMIUM_ZIP_SHA256" ]; then \
+      echo "$CHROMIUM_ZIP_SHA256  /tmp/chromium.zip" | sha256sum -c -; \
+    else \
+      echo "WARNING: CHROMIUM_ZIP_SHA256 not set; the Chromium zip is not verified" >&2; \
+    fi && \
     mkdir -p /out /tmp/chromium && unzip -q /tmp/chromium.zip -d /tmp/chromium && \
     chrome=$(find /tmp/chromium -maxdepth 3 -type f -name chrome | head -n 1) && \
     test -n "$chrome" && mv "$(dirname "$chrome")" /out/chromium && \
