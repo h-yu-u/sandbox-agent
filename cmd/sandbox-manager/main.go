@@ -90,6 +90,7 @@ func main() {
 		hcfg.APIKey = hb.Secret
 		hcfg.PreviewDomain = "" // previews go through the gateway
 		cfg.IdleTimeout = -1    // the control plane decides when to pause
+		cfg.MaxSandboxes = hb.Capacity
 		if hb.Name == "" {
 			hb.Name, _ = os.Hostname()
 		}

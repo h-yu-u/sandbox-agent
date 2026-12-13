@@ -53,6 +53,7 @@ services:
     environment:
       <<: *secrets
       ADMIN_API_KEY: ${ADMIN_API_KEY:?run deploy/gen-secrets.sh}
+      CREDENTIALS_KEYS: ${CREDENTIALS_KEYS:-}
       DATABASE_URL: postgres://sandbox:${POSTGRES_PASSWORD}@127.0.0.1:5432/sandbox?sslmode=disable
       REDIS_URL: redis://127.0.0.1:6379/0
       CONTROLPLANE_ADDR: ${CONTROLPLANE_ADDR:-:8080}

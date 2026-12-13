@@ -71,6 +71,7 @@ INTERNAL_SECRET=... sandbox-manager --addr 10.0.0.12:8081 \
 
 - 对外只暴露控制面和网关。沙箱的 sandboxd token 只存在于节点（容器 label），永远不发给客户端；客户端拿到的是控制面签发、默认 1 小时过期的访问令牌，只对一个沙箱有效。
 - `ADMIN_API_KEY`、`INTERNAL_SECRET`、`TOKEN_SIGNING_KEY` 不要复用；轮换 `TOKEN_SIGNING_KEY` 会让已发出的访问令牌全部失效。
+- 生产环境请设置 `CREDENTIALS_KEYS`（`gen-secrets.sh` 会生成），存储的凭据用它加密，可以独立于 `TOKEN_SIGNING_KEY` 轮换，见 [security.md](security.md#密钥轮换)。
 - API Key 在数据库里只存 SHA-256 哈希。
 - 默认只能用模板创建沙箱；`ALLOW_CUSTOM_IMAGES=1` 才允许调用方指定任意镜像。
 - 沙箱的网络出口、凭据注入和宿主机防火墙见 [security.md](security.md)。

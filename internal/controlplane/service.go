@@ -26,6 +26,9 @@ type Config struct {
 	AdminAPIKey    string
 	InternalSecret string // shared with nodes and gateways
 	SigningKey     []byte // shared with gateways (access tokens)
+	// CredentialKeys seal stored credentials, newest first. Empty: derived
+	// from SigningKey (development only; rotating SigningKey then breaks them).
+	CredentialKeys []CredentialKey
 	// SandboxDomain is the gateway's base host, e.g. "sandbox.example.com"
 	// or "sandbox.localhost:8000"; sandboxes live at {id}.<domain>.
 	SandboxDomain     string
@@ -143,7 +146,7 @@ func (s *Service) audit(ctx context.Context, a Actor, action, sandboxID string, 
 	}
 }
 
-func (s *Service) pickNode(ctx context.Context, runtime string) (Node, error) {
+func (s *Service) pickNode(ctx context.Context, runtime string, skip map[string]bool) (Node, error) {
 	nodes, err := s.store.ListNodes(ctx)
 	if err != nil {
 		return Node{}, err
@@ -156,7 +159,7 @@ func (s *Service) pickNode(ctx context.Context, runtime string) (Node, error) {
 	bestScore := 2.0
 	for i := range nodes {
 		n := &nodes[i]
-		if !n.Online || n.Draining || n.Capacity <= 0 || load[n.Name] >= n.Capacity {
+		if !n.Online || n.Draining || n.Capacity <= 0 || load[n.Name] >= n.Capacity || skip[n.Name] {
 			continue
 		}
 		if runtime != "" && !contains(n.Runtimes, runtime) {
@@ -246,18 +249,33 @@ func (s *Service) Create(ctx context.Context, a Actor, req CreateRequest) (Sandb
 		}
 	}
 
-	node, err := s.pickNode(ctx, runtime)
-	if err != nil {
-		return SandboxRecord{}, err
-	}
 	sb := SandboxRecord{
-		ID: newID("", 12), OrgID: a.OrgID, Node: node.Name, Template: tname, Image: image, Runtime: runtime,
+		ID: newID("", 12), OrgID: a.OrgID, Template: tname, Image: image, Runtime: runtime,
 		MemoryMB: mem, CPUs: cpus, IdleTimeout: idle, OnIdle: onIdle, Metadata: req.Metadata, State: "creating",
 	}
-	if err := s.store.InsertSandbox(ctx, sb); errors.Is(err, ErrQuota) {
-		return sb, &apiErr{http.StatusTooManyRequests, err.Error()}
-	} else if err != nil {
-		return sb, err
+	// pickNode reads load outside the transaction; InsertSandbox re-checks
+	// the node's capacity under a row lock, and we try the next node if it
+	// filled up meanwhile.
+	var node Node
+	full := map[string]bool{}
+	for {
+		var err error
+		if node, err = s.pickNode(ctx, runtime, full); err != nil {
+			return SandboxRecord{}, err
+		}
+		sb.Node = node.Name
+		err = s.store.InsertSandbox(ctx, sb)
+		if errors.Is(err, ErrNodeFull) {
+			full[node.Name] = true
+			continue
+		}
+		if errors.Is(err, ErrQuota) {
+			return sb, &apiErr{http.StatusTooManyRequests, err.Error()}
+		}
+		if err != nil {
+			return sb, err
+		}
+		break
 	}
 	if egressAllow != nil {
 		if err := s.store.SetSandboxEgress(ctx, sb.ID, egressAllow); err != nil {
@@ -493,7 +511,18 @@ func (s *Service) reconcile(ctx context.Context, nodeName string, reported map[s
 
 // ---- idle reaping ----
 
+// Reap pauses or deletes idle sandboxes. With several control plane
+// replicas only the one holding the reaper lock does it on a given tick.
 func (s *Service) Reap(ctx context.Context) {
+	release, ok, err := s.store.TryLock(ctx, lockReaper)
+	if err != nil {
+		s.log.Warn("reap: lock", "err", err)
+		return
+	}
+	if !ok {
+		return // another replica is reaping
+	}
+	defer release()
 	sbs, err := s.store.ListSandboxes(ctx, "", "")
 	if err != nil {
 		s.log.Warn("reap: list", "err", err)

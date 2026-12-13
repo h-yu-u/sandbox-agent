@@ -55,6 +55,9 @@ type Config struct {
 	// container's address on that network.
 	EgressProxy  string
 	EgressSecret []byte
+	// MaxSandboxes caps the sandboxes on this node (0: no cap). The control
+	// plane schedules within it too; this is the node's own guard.
+	MaxSandboxes int
 }
 
 func (c *Config) setDefaults() {
@@ -135,6 +138,9 @@ type CreateRequest struct {
 // ErrNotFound is returned for unknown sandbox IDs.
 var ErrNotFound = errors.New("sandbox not found")
 
+// ErrNodeFull is returned when the node already runs MaxSandboxes.
+var ErrNodeFull = errors.New("node is at capacity")
+
 // Manager owns the sandboxes of one node: it validates requests, waits for
 // sandboxd, tracks activity and pauses idle sandboxes. The workloads
 // themselves run on a Backend (Docker or Kubernetes).
@@ -147,6 +153,7 @@ type Manager struct {
 	activity map[string]time.Time // last activity per sandbox
 	inflight map[string]int       // open proxied requests (terminals, log follows)
 	resuming map[string]*sync.Mutex
+	creating int // Create calls past the capacity check
 }
 
 // New returns a manager for one Docker host.
@@ -253,6 +260,23 @@ func (m *Manager) Create(ctx context.Context, req CreateRequest) (*Sandbox, erro
 			"NO_PROXY="+noProxy, "no_proxy="+noProxy)
 	}
 
+	if m.cfg.MaxSandboxes > 0 {
+		m.mu.Lock()
+		m.creating++
+		pending := m.creating - 1
+		m.mu.Unlock()
+		defer func() { m.mu.Lock(); m.creating--; m.mu.Unlock() }()
+		all, err := m.b.List(ctx)
+		if err != nil {
+			return nil, err
+		}
+		// Pending creates may already be listed: counting them twice errs
+		// on the side of refusing.
+		if len(all)+pending >= m.cfg.MaxSandboxes {
+			return nil, ErrNodeFull
+		}
+	}
+
 	sb, err := m.b.Create(ctx, Spec{ID: id, Token: token, Image: image, Runtime: runtime, MemoryMB: mem, CPUs: cpus,
 		Env: env, IdleTimeout: int(idle.Seconds()), OnIdle: onIdle, Metadata: req.Metadata})
 	if err != nil {
@@ -355,6 +379,7 @@ func (m *Manager) Delete(ctx context.Context, id string, keepWorkspace bool) err
 	m.mu.Lock()
 	delete(m.activity, id)
 	delete(m.inflight, id)
+	delete(m.resuming, id)
 	m.mu.Unlock()
 	m.log.Info("sandbox deleted", "id", id, "kept_workspace", keepWorkspace)
 	return nil

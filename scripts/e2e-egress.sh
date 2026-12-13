@@ -48,3 +48,16 @@ echo "$r" | grep -q e2e-secret-value && fail "credential visible inside the sand
 
 sleep 2
 curl -fsS -H "$K" "$CP/v1/audit?limit=50" | jq -e '[.events[]|select(.action=="egress.denied")]|length>0' >/dev/null && pass "denials are in the audit log"
+
+# A sandbox's own list follows the org when the org tightens it later.
+sb2=$(curl -fsS -H "$K" -X POST "$CP/v1/sandboxes" -d "$(jq -nc --arg h "$(host "$ALLOWED_URL")" '{egress_allow:[$h],metadata:{suite:"egress"}}')")
+id2=$(echo "$sb2" | jq -r .id); tok2=$(echo "$sb2" | jq -r .access_token); api2=$(echo "$sb2" | jq -r .urls.api)
+trap 'curl -fsS -H "$K" -X DELETE "$CP/v1/sandboxes/$id" >/dev/null 2>&1 || true; curl -fsS -H "$K" -X DELETE "$CP/v1/sandboxes/$id2" >/dev/null 2>&1 || true' EXIT
+run2() { curl -fsS -H "Authorization: Bearer $tok2" -X POST "$api2/process/run" -d "$(jq -nc --arg c "$1" '{cmd:$c,timeout_ms:30000}')"; }
+[ "$(run2 "curl -sS -m 20 -o /dev/null -w '%{http_code}' '$ALLOWED_URL'" | jq -r .stdout)" = 200 ] && pass "sandbox with its own allowlist reaches the host"
+curl -fsS -H "$A" -X PATCH "$CP/v1/admin/orgs/$oid" -d '{"egress_allow":[]}' >/dev/null
+curl -fsS -H "Authorization: Bearer $INTERNAL_SECRET" "$CP/internal/sandboxes/$id2/egress" | jq -e '.allow==[]' >/dev/null && pass "org tightened: the sandbox's list is cut to it"
+sleep 16 # the proxy caches policies for 15 s
+r=$(run2 "curl -sS -m 20 -o /dev/null -w '%{http_code}' '$ALLOWED_URL'")
+echo "$r" | jq -r '.stdout + .stderr' | grep -q 403 && pass "proxy enforces the tightened list" || fail "after tightening: $r"
+echo "egress e2e passed"

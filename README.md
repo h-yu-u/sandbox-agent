@@ -49,7 +49,7 @@
 
 ## 快速开始
 
-需要 Docker（BuildKit）和 Go 1.25。生产或多租户使用请安装 [gVisor](https://gvisor.dev/docs/user_guide/install/)（`runsc install` 后重启 dockerd）。
+需要 Docker（BuildKit）和 Go 1.26。生产或多租户使用请安装 [gVisor](https://gvisor.dev/docs/user_guide/install/)（`runsc install` 后重启 dockerd）。
 
 ```bash
 make image                      # 构建沙箱镜像（约 3 GB）
@@ -100,7 +100,7 @@ const page = browser.contexts()[0].pages()[0];
 - 容器 `cap-drop ALL`，只加回 supervisord 和 sudo 必需的能力；不用 `--privileged`，不挂 Docker socket；限制内存（默认 4 GB、无 swap）、CPU（2 核）、PID 数（2048）。
 - 沙箱内所有服务只监听 `127.0.0.1`，唯一入口是 sandboxd，需要 token。token 通过文件传给 sandboxd，不会出现在 agent 进程的环境变量里；转发给 dev server 的请求会去掉 token。
 - 预览链接默认需要沙箱 token（首次带 `?token=`，之后靠 Cookie）；`--public-previews` 可关闭。
-- 沙箱 token 存在容器 label 里（manager 无状态、可重启），能访问 Docker 的人可以看到；阶段 2 改为存数据库。
+- Docker 后端把沙箱 token 存在容器 label 里（manager 无状态、可重启），能访问 Docker 的人可以看到，所以 Docker socket 只能给平台自己用。平台模式下外部调用方拿到的是控制面签发的短期访问令牌，看不到这个 token。
 
 ## 已验证
 

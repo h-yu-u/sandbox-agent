@@ -53,6 +53,14 @@ func main() {
 		log.Error("ADMIN_API_KEY (>= 16), INTERNAL_SECRET (>= 16) and TOKEN_SIGNING_KEY (>= 32 bytes) are required")
 		os.Exit(1)
 	}
+	var err error
+	if cfg.CredentialKeys, err = controlplane.ParseCredentialKeys(os.Getenv("CREDENTIALS_KEYS")); err != nil {
+		log.Error("config", "err", err)
+		os.Exit(1)
+	}
+	if len(cfg.CredentialKeys) == 0 {
+		log.Warn("CREDENTIALS_KEYS is not set: stored credentials are sealed with a key derived from TOKEN_SIGNING_KEY")
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -75,6 +83,11 @@ func main() {
 	if err := svc.Bootstrap(ctx); err != nil {
 		log.Error("bootstrap", "err", err)
 		os.Exit(1)
+	}
+	if moved, broken, err := svc.ResealCredentials(ctx); err != nil {
+		log.Warn("resealing credentials", "err", err)
+	} else if moved+broken > 0 {
+		log.Info("credentials moved to the current key", "moved", moved, "unreadable", broken)
 	}
 	go svc.RunReaper(ctx)
 	go svc.RunAuditConsumer(ctx)
