@@ -16,7 +16,13 @@ const instructions = `This server gives you a Linux sandbox (Ubuntu, user "agent
 with a real Chromium browser. Use run_command for builds and tests, start_process for dev servers,
 then browser_navigate to http://localhost:<port> and browser_snapshot to see the page; act on
 elements with the [ref=eN] values from the snapshot. get_preview_url gives a link a human can open.
-In platform mode a sandbox is created on first use; sandbox_id is optional on every tool.`
+In platform mode a sandbox is created on first use; sandbox_id is optional on every tool.
+
+Pages built with the kpc agent plugin expose window.__AGENT_BRIDGE__ (browser_agent_status says so).
+On those pages prefer browser_agent_snapshot / browser_agent_query / browser_agent_act: they address
+components by stable ref or label instead of eN refs. To turn a session into a replayable test:
+browser_set_env (clock, seed, dialogs, network record), recording_start, do the flow,
+recording_stop, then replay_run.`
 
 // NewServer builds the MCP server with all sandbox tools.
 func NewServer(b *backend) *mcp.Server {
@@ -48,6 +54,7 @@ func NewServer(b *backend) *mcp.Server {
 	mcp.AddTool(s, &mcp.Tool{Name: "browser_scroll", Description: "Scroll the page (or an element) by dy pixels (default 600 down)."}, t.scroll)
 	mcp.AddTool(s, &mcp.Tool{Name: "browser_evaluate", Description: "Evaluate a JavaScript expression in the page and return its JSON value (promises are awaited)."}, t.evaluate)
 	mcp.AddTool(s, &mcp.Tool{Name: "browser_screenshot", Description: "Take a screenshot of the page."}, t.screenshot)
+	addTestingTools(s, t)
 	return s
 }
 

@@ -82,6 +82,7 @@ func New(cfg Config, log *slog.Logger) *Server {
 		mux:     http.NewServeMux(),
 		started: time.Now(),
 	}
+	s.browser.workspace = cfg.Workspace
 	s.routes()
 	return s
 }
@@ -124,6 +125,7 @@ func (s *Server) routes() {
 	m.HandleFunc("POST /browser/eval", s.handleBrowserEval)
 	m.HandleFunc("GET /browser/screenshot", s.handleBrowserScreenshot)
 	m.HandleFunc("GET /browser/snapshot", s.handleBrowserSnapshot)
+	s.agentRoutes(m)
 	m.Handle("/cdp/", s.cdpProxy())
 
 	// Ports and previews
