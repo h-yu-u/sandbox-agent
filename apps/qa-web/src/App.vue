@@ -21,7 +21,7 @@ const studio = useQaStudio();
         :models="studio.availableModels.value"
         :draft="studio.draft.value"
         :is-creating="studio.isCreatingSession.value"
-        :is-running="studio.isRunning.value"
+        :is-running="studio.isRunning.value || studio.isReplaying.value"
         :need-human-reason="studio.activeNeedHuman.value"
         :error-message="studio.errorMessage.value"
         @update:target-url="(v) => (studio.targetUrlInput.value = v)"
@@ -44,10 +44,17 @@ const studio = useQaStudio();
         :is-refreshing-report="studio.isRefreshingReport.value"
         :need-human-reason="studio.activeNeedHuman.value"
         :workspace-files="studio.workspaceFiles.value"
+        :replay="studio.replay.value"
+        :replay-output="studio.replayOutput.value"
+        :is-loading-replay="studio.isLoadingReplay.value"
+        :is-replaying="studio.isReplaying.value"
         @switch-tab="studio.switchRightTab"
         @refresh-report="studio.refreshReport"
         @refresh-files="studio.refreshFiles"
         @create-session="studio.createNewSession"
+        @refresh-replay="studio.refreshReplay"
+        @run-replay="studio.startReplay"
+        @stop-replay="studio.stopReplay"
       />
     </div>
   </div>
