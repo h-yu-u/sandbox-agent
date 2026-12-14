@@ -35,6 +35,13 @@ export const QUICK_SCENARIOS: ReadonlyArray<QuickScenario> = [
     prompt:
       '请先用 qa-browser 实际走通目标网址的核心交互流程并截图验证，然后把通过的流程整理为 Playwright 测试脚本保存到 /workspace/tests/regression.spec.ts，并写入 /workspace/report.json。',
   },
+  {
+    id: 'record-replay',
+    label: '录制可回放用例（含接口 Mock）',
+    desc: '固定时钟与随机数，录制核心流程和接口响应，回放 3 次确认稳定，可在「回放用例」里反复执行',
+    prompt:
+      '请按 qa-sop 的「Record Once, Replay Many Times」流程：先用 qa-browser env 固定时钟、随机种子并自动处理弹窗，用 qa-browser agent status 检查组件 bridge；然后 qa-browser record start 录制目标网址的核心流程（有 bridge 时优先用 agent act 并加 --expect 断言），record stop 保存后执行 qa-browser replay --repeat 3，把回放结果写入 /workspace/report.json。',
+  },
 ];
 
 export function artifactUrl(sessionId: string, relPath: string): string {

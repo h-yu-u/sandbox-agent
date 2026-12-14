@@ -922,3 +922,130 @@ button:disabled {
   margin-left: auto;
   color: var(--text-muted);
 }
+
+/* ---- 回放用例 ---- */
+.replay-case-head,
+.replay-report-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.replay-report-head h4 {
+  margin: 0;
+}
+
+.replay-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.replay-case {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  cursor: pointer;
+}
+
+.replay-case > input {
+  margin-top: 3px;
+}
+
+.replay-case-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.replay-steps {
+  margin: 4px 0 !important;
+  overflow-wrap: anywhere;
+}
+
+.replay-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px;
+  margin-top: 14px;
+  font-size: 13px;
+}
+
+.replay-controls select,
+.replay-report-head select,
+.replay-num {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  font-size: 13px;
+}
+
+.replay-num {
+  width: 56px;
+}
+
+.replay-output {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: 8px;
+  background: #0f172a;
+  color: #e2e8f0;
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.replay-summary {
+  margin: 12px 0 0;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.8;
+}
+
+.replay-run-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.replay-error {
+  margin: 6px 0 0 !important;
+  color: var(--err) !important;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.replay-miss {
+  margin-top: 4px;
+  color: var(--warn);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.replay-step-list {
+  margin: 10px 0 0;
+  padding-left: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.replay-step-list li.failed {
+  color: var(--err);
+}

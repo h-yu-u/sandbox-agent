@@ -8,9 +8,28 @@ import {
   parseHarnessJsonLine,
   sanitizeArtifactPath,
 } from '../core/harness.js';
+import {
+  CASE_DIR,
+  REPORT_DIR,
+  REPORT_FILE,
+  buildReplayCommand,
+  normalizeReplayReport,
+  parseReplayRequest,
+  summarizeCase,
+} from '../core/replay.js';
 import type { SandboxClient } from '../services/sandboxClient.js';
 import type { SessionStore } from '../services/sessionStore.js';
-import type { ChatMessage, HarnessKind, QaReport, QaSession, StreamEvent, TimelineStep } from '../types.js';
+import type {
+  ChatMessage,
+  HarnessKind,
+  QaReport,
+  QaSession,
+  ReplayCaseInfo,
+  ReplayOverview,
+  ReplayReportView,
+  StreamEvent,
+  TimelineStep,
+} from '../types.js';
 
 const VALID_HARNESSES = new Set<HarnessKind>(['claude', 'codex', 'opencode']);
 
@@ -179,6 +198,44 @@ export function createQaServer(
     return { report, artifacts };
   }
 
+  async function readJsonFile(sandboxId: string, relPath: string): Promise<unknown> {
+    const file = await sandbox.readFileBytes(sandboxId, relPath);
+    if (!file) return null;
+    try {
+      return JSON.parse(file.bytes.toString('utf-8'));
+    } catch {
+      return null;
+    }
+  }
+
+  // Cases saved by `qa-browser record` and reports written by `sandboxd
+  // replay`, newest report first. `wanted` picks a report other than the
+  // newest.
+  async function loadReplayOverview(session: QaSession, wanted?: string): Promise<ReplayOverview> {
+    const caseEntries = (await sandbox.listFiles(session.sandboxId, CASE_DIR, false))
+      .filter((e) => !e.is_dir && REPORT_FILE.test(e.name))
+      .map((e) => e.name)
+      .sort()
+      .slice(0, 100);
+    const cases: ReplayCaseInfo[] = [];
+    for (const name of caseEntries) {
+      const info = summarizeCase(name, await readJsonFile(session.sandboxId, `${CASE_DIR}/${name}`));
+      if (info) cases.push(info);
+    }
+    const reports = (await sandbox.listFiles(session.sandboxId, REPORT_DIR, false))
+      .filter((e) => !e.is_dir && REPORT_FILE.test(e.name))
+      .map((e) => e.name)
+      .sort()
+      .reverse()
+      .slice(0, 50);
+    const pick = wanted && reports.includes(wanted) ? wanted : reports[0];
+    let report: ReplayReportView | null = null;
+    if (pick) {
+      report = normalizeReplayReport(pick, await readJsonFile(session.sandboxId, `${REPORT_DIR}/${pick}`));
+    }
+    return { cases, reports, report };
+  }
+
   const server = http.createServer(async (req, res) => {
     const method = req.method ?? 'GET';
     const urlObj = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
@@ -340,6 +397,26 @@ export function createQaServer(
         return;
       }
 
+      if (method === 'GET' && rest === '/replay') {
+        const wanted = urlObj.searchParams.get('report') ?? undefined;
+        sendJson(res, 200, await loadReplayOverview(session, wanted));
+        return;
+      }
+
+      if (method === 'POST' && rest === '/replay') {
+        if (session.runningProcessId || busy.has(sessionId)) {
+          sendError(res, 409, 'A QA task is already running in this session');
+          return;
+        }
+        busy.add(sessionId);
+        try {
+          await runReplay(req, res, session);
+        } finally {
+          busy.delete(sessionId);
+        }
+        return;
+      }
+
       if (method === 'POST' && rest === '/chat') {
         if (session.runningProcessId || busy.has(sessionId)) {
           sendError(res, 409, 'A QA task is already running in this session');
@@ -366,6 +443,48 @@ export function createQaServer(
       }
     }
   });
+
+  // Replays saved cases with `sandboxd replay` and answers once it has
+  // finished, with the new report. The run shows in the live browser, and
+  // POST /stop ends it like a chat run.
+  async function runReplay(req: http.IncomingMessage, res: http.ServerResponse, session: QaSession): Promise<void> {
+    const sessionId = session.id;
+    const input = parseReplayRequest(await readJsonBody(req));
+    if (typeof input === 'string') {
+      sendError(res, 400, input);
+      return;
+    }
+    const proc = await sandbox.startProcess(session.sandboxId, buildReplayCommand(input), 'qa-replay');
+    session.runningProcessId = proc.id;
+    saveIfLive(session);
+    const controller = new AbortController();
+    activeAbort.set(sessionId, controller);
+    let output = '';
+    let exitCode: number | null = null;
+    let stopped = false;
+    try {
+      exitCode = await sandbox.followProcessLogs(
+        session.sandboxId,
+        proc.id,
+        (ev) => {
+          if ((ev.type === 'stdout' || ev.type === 'stderr') && ev.data && output.length < 20_000) {
+            output += ev.data;
+          }
+        },
+        controller.signal,
+      );
+    } catch (err) {
+      if (!controller.signal.aborted) throw err;
+      stopped = true;
+    } finally {
+      activeAbort.delete(sessionId);
+      session.runningProcessId = null;
+      saveIfLive(session);
+    }
+    const overview = await loadReplayOverview(session, input.reportFile);
+    const report = overview.report?.file === input.reportFile ? overview.report : null;
+    sendJson(res, 200, { exitCode, stopped, output: output.slice(0, 20_000), report, overview });
+  }
 
   async function runChat(req: http.IncomingMessage, res: http.ServerResponse, session: QaSession): Promise<void> {
     const sessionId = session.id;
