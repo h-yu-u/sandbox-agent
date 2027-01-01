@@ -7,6 +7,8 @@ export interface Conversation {
   kind: ConversationKind;
   title: string;
   summary: string;
+  /** Messages up to this row are covered by `summary`. */
+  summaryUpTo: number;
   /** The QA Studio session (and so the sandbox and live browser) this conversation drives. */
   qaSessionId: string | null;
   /** A sandbox the agent created for a conversation with no QA session. */
@@ -17,13 +19,32 @@ export interface Conversation {
   updatedAt: string;
 }
 
+/**
+ * - chat: starts a turn, or is a turn's reply;
+ * - interject: the user wrote while the turn ran;
+ * - aside: the agent's quick answer to an interjection;
+ * - notice: a line from the system (a background task lost in a restart).
+ */
+export type MessageKind = 'chat' | 'interject' | 'aside' | 'notice';
+
 export interface AgentMessage {
   id: string;
   conversationId: string;
   turnId: string | null;
   role: 'user' | 'assistant';
+  kind: MessageKind;
   content: string;
   createdAt: string;
+}
+
+/** What started a turn: the user, a finished background task, or a schedule. */
+export type TurnTrigger = 'user' | 'job' | 'schedule';
+
+/** The one next step offered as a button under a reply. */
+export interface Suggestion {
+  label: string;
+  /** Sent as the user's message when they press the button. */
+  prompt: string;
 }
 
 export type TurnState = 'running' | 'done' | 'needs_human' | 'stopped' | 'error';
@@ -56,22 +77,26 @@ export interface TurnStatus {
   step: number;
   startedAt: string;
   elapsedMs: number;
-  /** Set while the turn waits for the user, e.g. to log in in the live browser. */
-  waiting?: { kind: 'takeover'; reason: string };
+  /** Set while the turn waits for the user: to act in the live browser, or to approve something. */
+  waiting?: { kind: 'takeover'; reason: string } | { kind: 'approval'; reason: string; approvalId: string; risk: string };
 }
 
 export interface Turn {
   id: string;
   conversationId: string;
   status: TurnState;
+  trigger: TurnTrigger;
+  /** Shown instead of a user message when something else started the turn. */
+  label: string | null;
   startedAt: string;
   endedAt: string | null;
   stats: TurnStats;
+  suggestion: Suggestion | null;
   /** The status card's last state, so a reloaded page shows it as it ended. */
   final: TurnStatus | null;
 }
 
-export type StepKind = 'model' | 'tool' | 'subagent' | 'say' | 'error';
+export type StepKind = 'model' | 'tool' | 'subagent' | 'say' | 'approval' | 'error';
 
 export interface AgentStep {
   id: string;
@@ -89,25 +114,104 @@ export interface AgentStep {
   tokens: number | null;
 }
 
+export type JobKind = 'qa' | 'code' | 'replay';
+export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'stopped' | 'lost';
+
+/** One piece of sandbox work. In the background it outlives the turn that started it. */
 export interface Job {
   id: string;
+  conversationId: string;
+  /** Empty for work a schedule started. */
   turnId: string;
   sandboxId: string;
+  kind: JobKind;
+  title: string;
   harness: string;
   processId: string | null;
-  state: 'running' | 'done' | 'failed' | 'stopped' | 'lost';
+  state: JobState;
+  background: boolean;
+  /** What it is doing now, or how it ended. */
+  headline: string;
+  /** The page under test (host and path), to spot a goal tested again and again. */
+  target: string;
   createdAt: string;
   updatedAt: string;
 }
 
+export type ApprovalState = 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+
+export interface Approval {
+  id: string;
+  conversationId: string;
+  turnId: string;
+  jobId: string | null;
+  summary: string;
+  /** Why it needs a yes: what happens if it goes wrong. */
+  risk: string;
+  state: ApprovalState;
+  /** What the user added when deciding. */
+  note: string;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface Memory {
+  id: string;
+  /** 'global', or the host of the site it is about. */
+  scope: string;
+  content: string;
+  source: 'chat' | 'manual';
+  conversationId: string | null;
+  createdAt: string;
+}
+
+export type ScheduleKind = 'replay' | 'task';
+
+export interface Schedule {
+  id: string;
+  conversationId: string;
+  title: string;
+  cron: string;
+  timezone: string;
+  kind: ScheduleKind;
+  /** replay: the cases (empty = all). */
+  cases: string[];
+  repeat: number;
+  /** task: what the agent is asked to do. */
+  task: string;
+  enabled: boolean;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastStatus: 'running' | 'passed' | 'failed' | 'done' | null;
+  lastSummary: string;
+  createdAt: string;
+}
+
 export type AgentEventBody =
-  | { type: 'turn.start'; turnId: string; userMessageId: string; startedAt: string }
+  | {
+      type: 'turn.start';
+      turnId: string;
+      trigger: TurnTrigger;
+      label: string | null;
+      userMessageId: string | null;
+      /** The message that started the turn, so every open page can show it. */
+      message: AgentMessage | null;
+      /** Echoes the sender's own id for the message. */
+      clientId?: string;
+      startedAt: string;
+    }
   | ({ type: 'status' } & TurnStatus)
   | { type: 'step'; step: AgentStep }
+  /** A message added or changed outside the normal reply: an interjection, its answer, a notice. */
+  | { type: 'message'; message: AgentMessage; clientId?: string }
   | { type: 'reply.delta'; turnId: string; text: string }
   /** Text streamed as a reply turned out to precede a tool call: the client drops it. */
   | { type: 'reply.reset'; turnId: string }
-  | { type: 'turn.end'; turnId: string; status: TurnState; stats: TurnStats; messageId: string | null }
+  | { type: 'turn.end'; turnId: string; status: TurnState; stats: TurnStats; messageId: string | null; suggestion: Suggestion | null }
+  | { type: 'job'; job: Job }
+  | { type: 'approval'; approval: Approval }
+  /** Approvals, tasks, memories or schedules changed somewhere: refetch the inbox. */
+  | { type: 'inbox' }
   /** Events were missed (restart, or too far behind): reload the conversation. */
   | { type: 'resync' };
 

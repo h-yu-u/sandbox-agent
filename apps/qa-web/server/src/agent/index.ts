@@ -9,43 +9,110 @@ import path from 'node:path';
 import type { AppConfig } from '../config.js';
 import type { SandboxClient } from '../services/sandboxClient.js';
 import type { SessionStore } from '../services/sessionStore.js';
+import type { QaSession } from '../types.js';
+import { ApprovalCenter } from './approvals.js';
 import { EventHub } from './events.js';
 import { createAgentRoutes, type AgentRouteHandler } from './http.js';
+import { JobManager } from './jobs.js';
+import { MemoryBook } from './memory.js';
 import { loadModelConfig } from './model/config.js';
 import { ModelRouter } from './model/router.js';
-import { AgentRuntime } from './runtime.js';
+import { AgentRuntime, formatDuration } from './runtime.js';
+import { Scheduler, type RunOutcome } from './scheduler.js';
 import { AgentStore } from './store.js';
-import type { SandboxBinding } from './subagent.js';
+import type { SandboxBinding, SandboxOps } from './subagent.js';
+import { assistantTools, formatWhen } from './tools/assistant.js';
 import { builtinTools, type SandboxResolver } from './tools/builtin.js';
-import { ToolRegistry } from './tools/registry.js';
-import type { Conversation } from './types.js';
+import { ToolRegistry, type ToolResult } from './tools/registry.js';
+import { replayWork } from './tools/work.js';
+import type { Conversation, Job, Schedule, Suggestion } from './types.js';
 
 export interface AgentService {
   routes: AgentRouteHandler;
   runtime: AgentRuntime;
   store: AgentStore;
   router: ModelRouter;
-  /** The QA session was deleted: stop its turn and drop its conversation. */
+  scheduler: Scheduler;
+  /** Starts the scheduler and tells conversations about work lost in a restart. */
+  start(): void;
+  /** The QA session was deleted: stop its work and drop its conversation. */
   onSessionDeleted(sessionId: string): void;
-  /** The QA session's stop button: stop its running turn too. */
+  /** The QA session's stop button: stop its running turn and background work too. */
   onSessionStop(sessionId: string): void;
+  close(): void;
 }
 
 export function loadPersona(): string {
   return fs.readFileSync(new URL('./persona.md', import.meta.url), 'utf-8');
 }
 
+/** Tested this many times by hand, a page is worth a scheduled replay. */
+const TESTS_BEFORE_SCHEDULE = 3;
+
+function envMs(raw: string | undefined, fallback: number): number {
+  const n = Number.parseInt(raw ?? '', 10);
+  return Number.isFinite(n) && n >= 0 ? n : fallback;
+}
+
+/** Offers a scheduled replay on every third finished test of the same page, unless one exists. */
+export function suggestSchedule(store: AgentStore, conv: Conversation, jobs: Job[]): Suggestion | null {
+  const tested = jobs.find((j) => j.kind === 'qa' && j.state === 'done' && j.target);
+  if (!tested || store.listSchedules(conv.id).some((s) => s.kind === 'replay')) return null;
+  const times = store.countTests(conv.id, tested.target);
+  if (times < TESTS_BEFORE_SCHEDULE || times % TESTS_BEFORE_SCHEDULE !== 0) return null;
+  return {
+    label: `测过 ${times} 次了，做成每天自动回归`,
+    prompt: '把这个页面做成每天早上 9 点的定时回归。还没有录好的用例就先录一个核心流程，回放稳定以后再建定时任务。',
+  };
+}
+
 export function createAgentService(opts: {
   cfg: AppConfig;
-  sandbox: SandboxClient;
+  sandbox: SandboxOps & Pick<SandboxClient, 'createSandbox' | 'waitSandboxReady'>;
   sessions: SessionStore;
   env?: NodeJS.ProcessEnv;
   dbFile?: string;
 }): AgentService {
   const { cfg, sandbox, sessions } = opts;
+  const env = opts.env ?? process.env;
   const store = new AgentStore(opts.dbFile ?? path.join(cfg.dataDir, 'agent.db'));
   const hub = new EventHub();
-  const router = new ModelRouter(loadModelConfig(opts.env));
+  const router = new ModelRouter(loadModelConfig(env));
+  const inboxChanged = (): void => hub.broadcast({ type: 'inbox' });
+
+  const sessionOf = (conv: Conversation): QaSession | undefined => (conv.qaSessionId ? sessions.get(conv.qaSessionId) : undefined);
+  const targetUrl = (conv: Conversation): string => sessionOf(conv)?.targetUrl ?? '';
+
+  const approvals = new ApprovalCenter(store, {
+    timeoutMs: envMs(env.AGENT_APPROVAL_TIMEOUT_MS, 30 * 60_000),
+    onChange(approval) {
+      hub.emit(approval.conversationId, { type: 'approval', approval });
+      inboxChanged();
+    },
+  });
+
+  const jobs = new JobManager(store, {
+    onChange(job) {
+      hub.emit(job.conversationId, { type: 'job', job });
+    },
+    onBackgroundDone(job, result) {
+      // A scheduled replay reports through its schedule.
+      if (job.turnId) reportJob(job, result);
+    },
+  });
+
+  function reportJob(job: Job, result: ToolResult): void {
+    const took = formatDuration(Date.parse(job.updatedAt) - Date.parse(job.createdAt));
+    runtime.trigger(job.conversationId, {
+      trigger: 'job',
+      label: `后台任务${result.ok ? '做完了' : '没做成'}：${job.title}`,
+      prompt:
+        `[后台任务结果] 你之前放到后台的“${job.title}”结束了，用时 ${took}。下面是它的结果，是你转述的唯一依据。` +
+        `用你自己的话告诉用户，先说结论。\n${JSON.stringify(result.content ?? null).slice(0, 16_000)}`,
+      waiting: result.needHuman,
+      job,
+    });
+  }
 
   const resolver: SandboxResolver = {
     async resolve(conv: Conversation): Promise<SandboxBinding> {
@@ -60,6 +127,7 @@ export function createAgentService(opts: {
             // Saves unless the session was deleted meanwhile.
             if (sessions.get(session.id) === session) sessions.set(session);
           },
+          busyElsewhere: () => !!session.runningProcessId && !jobs.ownsProcess(session.sandboxId, session.runningProcessId),
         };
       }
       let sandboxId = store.getConversation(conv.id)?.sandboxId ?? conv.sandboxId;
@@ -73,28 +141,91 @@ export function createAgentService(opts: {
     },
   };
 
-  const tools = new ToolRegistry().register(...builtinTools({ store, sandbox, sandboxes: resolver }));
-  const runtime = new AgentRuntime({
+  const memory = new MemoryBook(store, inboxChanged);
+
+  async function runSchedule(s: Schedule): Promise<RunOutcome> {
+    const conv = store.getConversation(s.conversationId);
+    if (!conv) throw new Error('会话已经删除');
+    if (s.kind === 'task') {
+      runtime.trigger(conv.id, {
+        trigger: 'schedule',
+        label: `定时任务：${s.title}`,
+        prompt: `[定时任务] 用户之前定的“${s.title}”到点了，现在做：${s.task}`,
+      });
+      return { status: 'done', summary: '已经开始，结果在聊天里' };
+    }
+    const binding = await resolver.resolve(conv);
+    const handle = jobs.start({
+      conversation: conv,
+      turnId: '',
+      sandboxId: binding.sandboxId,
+      kind: 'replay',
+      title: s.title,
+      harness: 'replay',
+      run: (ctx, hooks) => replayWork({ sandbox, binding, cases: s.cases, repeat: s.repeat }, ctx, hooks),
+    });
+    const result = await handle.done;
+    const summary = result.summary ?? '';
+    if (result.ok) return { status: 'passed', summary };
+    // Stopped by the user: nothing to report.
+    if (handle.job.state === 'stopped') return { status: 'failed', summary };
+    // Passing runs stay quiet; a failure is worth interrupting for.
+    const ran = typeof (result.content as { failed?: unknown } | null)?.failed === 'number';
+    runtime.trigger(conv.id, {
+      trigger: 'schedule',
+      label: `${ran ? '定时回归没通过' : '定时回归没跑成'}：${s.title}`,
+      prompt:
+        (ran
+          ? `[定时回归失败] “${s.title}”刚跑完，没有全部通过。告诉用户哪条挂了、挂在哪一步，问要不要去看看。`
+          : `[定时回归没跑成] “${s.title}”到点了，但没有跑起来。告诉用户原因，不要说成用例没通过。`) +
+        '下面是结果，是你转述的唯一依据。\n' +
+        JSON.stringify(result.content ?? null).slice(0, 16_000),
+    });
+    return { status: 'failed', summary };
+  }
+
+  const scheduler = new Scheduler(store, runSchedule, { timezone: env.AGENT_TIMEZONE, onChange: inboxChanged });
+
+  const tools = new ToolRegistry().register(
+    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
+    ...assistantTools({ store, memory, scheduler, targetUrl }),
+  );
+
+  const runtime: AgentRuntime = new AgentRuntime({
     store,
     hub,
     models: router,
     tools,
+    approvals,
     persona: loadPersona(),
+    limits: { turnTokens: envMs(env.AGENT_TURN_TOKEN_BUDGET, 400_000) || Number.POSITIVE_INFINITY },
     context(conv) {
-      const lines = [`- 现在时间：${new Date().toLocaleString('zh-CN', { hour12: false })}`];
-      const session = conv.qaSessionId ? sessions.get(conv.qaSessionId) : undefined;
+      const now = new Date().toLocaleString('zh-CN', { hour12: false, timeZone: scheduler.timezone, weekday: 'short', year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+      const lines = [`- 现在时间：${now}（${scheduler.timezone}）`];
+      const session = sessionOf(conv);
       if (session) {
         lines.push(session.targetUrl ? `- 目标网址：${session.targetUrl}` : '- 用户还没填目标网址，需要测试时先问一句。');
         lines.push('- 沙箱已就绪，右侧是它的实时浏览器，用户可以随时接管。');
       } else {
         lines.push('- 需要动手时会自动准备一个沙箱。');
       }
+      for (const j of jobs.active(conv.id)) {
+        const ran = formatDuration(Date.now() - Date.parse(j.createdAt));
+        lines.push(`- 后台任务 ${j.id}：${j.title}，${j.state === 'queued' ? '在排队' : `已经跑了 ${ran}，现在：${j.headline}`}`);
+      }
+      for (const s of store.listSchedules(conv.id)) {
+        const last = s.lastStatus ? `，上次${s.lastStatus === 'passed' ? '通过' : s.lastStatus === 'failed' ? '没通过' : '跑过'}` : '';
+        lines.push(`- 定时任务 ${s.id}：${s.title}（${s.cron}），${s.enabled ? `下次 ${formatWhen(s.nextRunAt, s.timezone)}` : '已暂停'}${last}`);
+      }
+      const remembered = memory.promptLines(session?.targetUrl ?? '');
+      if (remembered.length) lines.push('', '## 你记得的事', '', ...remembered);
       return lines.join('\n');
     },
-    isBusy(conv) {
-      const session = conv.qaSessionId ? sessions.get(conv.qaSessionId) : undefined;
-      return !!session?.runningProcessId;
+    defaultPrefs(conv) {
+      const session = sessionOf(conv);
+      return session ? { harness: session.harness, model: session.model || undefined } : {};
     },
+    suggest: (conv, done) => suggestSchedule(store, conv, done),
   });
 
   const routes = createAgentRoutes({
@@ -102,29 +233,58 @@ export function createAgentService(opts: {
     store,
     hub,
     models: router,
+    jobs,
+    approvals,
+    memory,
+    scheduler,
     qaSession: (id) => sessions.get(id),
-    setTargetUrl(conv, url) {
-      const session = conv.qaSessionId ? sessions.get(conv.qaSessionId) : undefined;
-      if (session && session.targetUrl !== url) {
-        session.targetUrl = url;
-        sessions.set(session);
-      }
+    onMessage(conv, prefs) {
+      const session = sessionOf(conv);
+      if (!session) return;
+      const next = {
+        targetUrl: prefs.targetUrl ?? session.targetUrl,
+        harness: prefs.harness === 'claude' || prefs.harness === 'codex' || prefs.harness === 'opencode' ? prefs.harness : session.harness,
+        model: prefs.model ?? session.model,
+      };
+      if (next.targetUrl === session.targetUrl && next.harness === session.harness && next.model === session.model) return;
+      Object.assign(session, next);
+      sessions.set(session);
     },
   });
+
+  const stopWork = (conversationId: string): void => {
+    const live = runtime.runningTurn(conversationId);
+    if (live) runtime.stop(live.turnId);
+    jobs.stopAll(conversationId);
+  };
 
   return {
     routes,
     runtime,
     store,
     router,
-    onSessionDeleted(sessionId) {
-      const live = runtime.runningTurn(sessionId);
-      if (live) runtime.stop(live.turnId);
-      if (store.getConversation(sessionId)) store.deleteConversation(sessionId);
+    scheduler,
+    start() {
+      for (const job of store.lostJobs) {
+        // Its process may still be driving the browser with nobody listening.
+        if (job.processId) void sandbox.killProcess(job.sandboxId, job.processId).catch(() => undefined);
+        if (store.getConversation(job.conversationId) && job.turnId) {
+          runtime.notice(job.conversationId, `服务重启了一下，“${job.title}”没跑完就断了。要重新跑的话说一声。`);
+        }
+      }
+      scheduler.start();
     },
-    onSessionStop(sessionId) {
-      const live = runtime.runningTurn(sessionId);
-      if (live) runtime.stop(live.turnId);
+    onSessionDeleted(sessionId) {
+      stopWork(sessionId);
+      runtime.forget(sessionId);
+      approvals.cancelAll(sessionId);
+      if (store.getConversation(sessionId)) store.deleteConversation(sessionId);
+      inboxChanged();
+    },
+    onSessionStop: stopWork,
+    close() {
+      scheduler.stop();
+      store.close();
     },
   };
 }

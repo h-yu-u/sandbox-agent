@@ -48,6 +48,11 @@ export class EventHub {
     return ev;
   }
 
+  /** Tells every open page, whichever conversation it shows. */
+  broadcast(body: AgentEventBody): void {
+    for (const [id, ch] of this.channels) if (ch.listeners.size) this.emit(id, body);
+  }
+
   /**
    * Subscribes to a conversation. With `lastEventId`, first returns the
    * events after it (`missed`), or `resync: true` when they are gone.

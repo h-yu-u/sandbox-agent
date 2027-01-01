@@ -1,20 +1,30 @@
 // HTTP API of the main agent:
 //   GET    /api/conversations                  list
 //   POST   /api/conversations                  create (kind main or side)
-//   GET    /api/conversations/{id}             messages, turns, the running turn
+//   GET    /api/conversations/{id}             messages, turns, the running turn, background work
 //   DELETE /api/conversations/{id}
-//   POST   /api/conversations/{id}/messages    send; starts a turn (409 while one runs)
+//   POST   /api/conversations/{id}/messages    send; starts a turn, or joins the running one
 //   GET    /api/conversations/{id}/events      SSE, resumes with Last-Event-ID or ?after=
 //   POST   /api/turns/{id}/stop                stop a turn
+//   POST   /api/turns/{id}/background          move its sandbox work to the background
 //   GET    /api/turns/{id}/steps               the turn's activity log
+//   GET    /api/inbox                          approvals, background work, memories, schedules
+//   POST   /api/approvals/{id}                 { decision: approve | deny, note? }
+//   POST   /api/jobs/{id}/stop
+//   GET, POST /api/memory, DELETE /api/memory/{id}
+//   GET, POST /api/schedules, PATCH, DELETE /api/schedules/{id}, POST /api/schedules/{id}/run
 //   GET    /api/models                         roles and listed models; ?probe=1 tests each role
 import crypto from 'node:crypto';
 import type http from 'node:http';
 import { readJsonBody, sendError, sendJson } from '../http/util.js';
 import type { QaSession } from '../types.js';
+import type { ApprovalCenter } from './approvals.js';
 import type { EventHub } from './events.js';
+import type { JobManager } from './jobs.js';
+import type { MemoryBook } from './memory.js';
 import type { ModelRouter } from './model/router.js';
-import { BusyError, type AgentRuntime } from './runtime.js';
+import type { AgentRuntime } from './runtime.js';
+import type { Scheduler } from './scheduler.js';
 import type { AgentStore } from './store.js';
 import type { AgentEvent, Conversation } from './types.js';
 
@@ -23,10 +33,14 @@ export interface AgentRouteDeps {
   store: AgentStore;
   hub: EventHub;
   models: Pick<ModelRouter, 'roles' | 'listModels' | 'probe'>;
+  jobs: JobManager;
+  approvals: ApprovalCenter;
+  memory: MemoryBook;
+  scheduler: Scheduler;
   /** The QA session with this id, whose conversation is created on first use. */
   qaSession?(id: string): QaSession | undefined;
-  /** Saves the target URL the UI sent with a message onto the QA session. */
-  setTargetUrl?(conv: Conversation, url: string): void;
+  /** Saves the target URL and sub-agent settings the UI sent with a message onto the QA session. */
+  onMessage?(conv: Conversation, prefs: { targetUrl?: string; harness?: string; model?: string }): void;
   heartbeatMs?: number;
 }
 
@@ -37,7 +51,7 @@ function cleanPref(v: unknown): string | undefined {
 }
 
 export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
-  const { runtime, store, hub } = deps;
+  const { runtime, store, hub, jobs, approvals, memory, scheduler } = deps;
   const heartbeatMs = deps.heartbeatMs ?? 15_000;
 
   /** The conversation, created for a QA session the first time it is used. */
@@ -122,13 +136,16 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           messages: store.listMessages(conv.id),
           turns: store.listTurns(conv.id),
           live: live ? { ...live, steps: store.listSteps(live.turnId) } : null,
+          jobs: jobs.active(conv.id).filter((j) => j.background),
+          approvals: store.listApprovals({ conversationId: conv.id, pending: true }),
           lastEventId: hub.currentId(conv.id),
         });
         return true;
       }
       if (sub === '' && method === 'DELETE') {
-        const live = runtime.runningTurn(conv.id);
-        if (live) runtime.stop(live.turnId);
+        jobs.stopAll(conv.id);
+        runtime.forget(conv.id);
+        approvals.cancelAll(conv.id);
         store.deleteConversation(conv.id);
         sendJson(res, 200, { deleted: conv.id });
         return true;
@@ -144,15 +161,11 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           sendError(res, 400, 'content is too long');
           return true;
         }
-        if (typeof body.targetUrl === 'string') deps.setTargetUrl?.(conv, body.targetUrl.trim());
-        try {
-          const started = runtime.postMessage(conv.id, content, { harness: cleanPref(body.harness), model: cleanPref(body.model) });
-          started.done.catch((err) => console.error('[agent] turn failed:', err));
-          sendJson(res, 202, { turnId: started.turnId, userMessageId: started.userMessageId });
-        } catch (err) {
-          if (err instanceof BusyError) sendError(res, 409, err.message);
-          else throw err;
-        }
+        const prefs = { harness: cleanPref(body.harness), model: cleanPref(body.model) };
+        deps.onMessage?.(conv, { ...prefs, ...(typeof body.targetUrl === 'string' ? { targetUrl: body.targetUrl.trim() } : {}) });
+        const posted = runtime.postMessage(conv.id, content, prefs, cleanPref(body.clientId));
+        posted.done.catch((err) => console.error('[agent] turn failed:', err));
+        sendJson(res, 202, { turnId: posted.turnId, userMessageId: posted.userMessageId, interjected: posted.interjected });
         return true;
       }
       if (sub === '/events' && method === 'GET') {
@@ -163,7 +176,7 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       return true;
     }
 
-    const turnMatch = /^\/api\/turns\/([^/]+)\/(stop|steps)$/.exec(p);
+    const turnMatch = /^\/api\/turns\/([^/]+)\/(stop|steps|background)$/.exec(p);
     if (turnMatch) {
       const turnId = decodeURIComponent(turnMatch[1]);
       const turn = store.getTurn(turnId);
@@ -175,12 +188,128 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
         sendJson(res, 200, { stopped: runtime.stop(turnId) });
         return true;
       }
+      if (turnMatch[2] === 'background' && method === 'POST') {
+        sendJson(res, 200, { moved: runtime.sendToBackground(turnId) });
+        return true;
+      }
       if (turnMatch[2] === 'steps' && method === 'GET') {
         sendJson(res, 200, { steps: store.listSteps(turnId) });
         return true;
       }
       sendError(res, 405, 'Method not allowed');
       return true;
+    }
+
+    if (p === '/api/inbox' && method === 'GET') {
+      const titles: Record<string, string> = {};
+      for (const c of store.listConversations()) titles[c.id] = deps.qaSession?.(c.id)?.title ?? c.title;
+      const recent = store.listApprovals({ limit: 30 });
+      sendJson(res, 200, {
+        approvals: recent,
+        jobs: [...jobs.active(), ...store.listJobs({ limit: 20 }).filter((j) => j.background && j.state !== 'running' && j.state !== 'queued')],
+        memories: memory.list(),
+        schedules: store.listSchedules(),
+        titles,
+      });
+      return true;
+    }
+
+    const approvalMatch = /^\/api\/approvals\/([^/]+)$/.exec(p);
+    if (approvalMatch && method === 'POST') {
+      const body = await readJsonBody(req);
+      if (body.decision !== 'approve' && body.decision !== 'deny') {
+        sendError(res, 400, 'decision must be approve or deny');
+        return true;
+      }
+      const id = decodeURIComponent(approvalMatch[1]);
+      const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : '';
+      const approval = approvals.decide(id, body.decision === 'approve', note);
+      if (approval) sendJson(res, 200, { approval });
+      else if (store.getApproval(id)) sendError(res, 409, '这个请求已经处理过，或者过期了');
+      else sendError(res, 404, `Approval not found: ${id}`);
+      return true;
+    }
+
+    const jobMatch = /^\/api\/jobs\/([^/]+)\/stop$/.exec(p);
+    if (jobMatch && method === 'POST') {
+      sendJson(res, 200, { stopped: jobs.stop(decodeURIComponent(jobMatch[1])) });
+      return true;
+    }
+
+    if (p === '/api/memory') {
+      if (method === 'GET') {
+        sendJson(res, 200, { memories: memory.list() });
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = memory.save({
+          content: typeof body.content === 'string' ? body.content : '',
+          scope: cleanPref(body.scope),
+          source: 'manual',
+        });
+        if (typeof saved === 'string') sendError(res, 400, saved);
+        else sendJson(res, 201, { memory: saved });
+        return true;
+      }
+    }
+    const memoryMatch = /^\/api\/memory\/([^/]+)$/.exec(p);
+    if (memoryMatch && method === 'DELETE') {
+      const id = decodeURIComponent(memoryMatch[1]);
+      if (memory.forget(id)) sendJson(res, 200, { deleted: id });
+      else sendError(res, 404, `Memory not found: ${id}`);
+      return true;
+    }
+
+    if (p === '/api/schedules') {
+      if (method === 'GET') {
+        sendJson(res, 200, { schedules: store.listSchedules() });
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const conv = typeof body.conversationId === 'string' ? conversation(body.conversationId) : null;
+        if (!conv) {
+          sendError(res, 404, 'Conversation not found');
+          return true;
+        }
+        const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+        const made = scheduler.create({
+          conversationId: conv.id,
+          title: str(body.title),
+          cron: str(body.cron),
+          kind: body.kind === 'task' ? 'task' : 'replay',
+          cases: Array.isArray(body.cases) ? body.cases.filter((c): c is string => typeof c === 'string') : [],
+          repeat: typeof body.repeat === 'number' ? body.repeat : 1,
+          task: str(body.task),
+        });
+        if (typeof made === 'string') sendError(res, 400, made);
+        else sendJson(res, 201, { schedule: made });
+        return true;
+      }
+    }
+    const scheduleMatch = /^\/api\/schedules\/([^/]+)(\/run)?$/.exec(p);
+    if (scheduleMatch) {
+      const id = decodeURIComponent(scheduleMatch[1]);
+      if (!store.getSchedule(id)) {
+        sendError(res, 404, `Schedule not found: ${id}`);
+        return true;
+      }
+      if (scheduleMatch[2] && method === 'POST') {
+        sendJson(res, 202, { started: scheduler.runNow(id) });
+        return true;
+      }
+      if (!scheduleMatch[2] && method === 'PATCH') {
+        const body = await readJsonBody(req);
+        if (typeof body.enabled !== 'boolean') sendError(res, 400, 'enabled must be true or false');
+        else sendJson(res, 200, { schedule: scheduler.setEnabled(id, body.enabled) });
+        return true;
+      }
+      if (!scheduleMatch[2] && method === 'DELETE') {
+        scheduler.remove(id);
+        sendJson(res, 200, { deleted: id });
+        return true;
+      }
     }
 
     return false;

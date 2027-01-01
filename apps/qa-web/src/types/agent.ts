@@ -1,13 +1,24 @@
 // Mirrors server/src/agent/types.ts: the main agent's conversations, turns,
 // activity log and event stream.
 
+/** interject: sent while the turn ran; aside: the quick answer to it; notice: a line from the system. */
+export type MessageKind = 'chat' | 'interject' | 'aside' | 'notice';
+
 export interface AgentMessage {
   id: string;
   conversationId: string;
   turnId: string | null;
   role: 'user' | 'assistant';
+  kind: MessageKind;
   content: string;
   createdAt: string;
+}
+
+export type TurnTrigger = 'user' | 'job' | 'schedule';
+
+export interface Suggestion {
+  label: string;
+  prompt: string;
 }
 
 export type TurnState = 'running' | 'done' | 'needs_human' | 'stopped' | 'error';
@@ -37,20 +48,23 @@ export interface TurnStatus {
   step: number;
   startedAt: string;
   elapsedMs: number;
-  waiting?: { kind: 'takeover'; reason: string };
+  waiting?: { kind: 'takeover'; reason: string } | { kind: 'approval'; reason: string; approvalId: string; risk: string };
 }
 
 export interface AgentTurn {
   id: string;
   conversationId: string;
   status: TurnState;
+  trigger: TurnTrigger;
+  label: string | null;
+  suggestion: Suggestion | null;
   startedAt: string;
   endedAt: string | null;
   stats: TurnStats;
   final: TurnStatus | null;
 }
 
-export type StepKind = 'model' | 'tool' | 'subagent' | 'say' | 'error';
+export type StepKind = 'model' | 'tool' | 'subagent' | 'say' | 'approval' | 'error';
 
 export interface AgentStep {
   id: string;
@@ -67,6 +81,66 @@ export interface AgentStep {
   tokens: number | null;
 }
 
+export interface Job {
+  id: string;
+  conversationId: string;
+  turnId: string;
+  kind: 'qa' | 'code' | 'replay';
+  title: string;
+  state: 'queued' | 'running' | 'done' | 'failed' | 'stopped' | 'lost';
+  background: boolean;
+  headline: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Approval {
+  id: string;
+  conversationId: string;
+  turnId: string;
+  summary: string;
+  risk: string;
+  state: 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+  note: string;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface Memory {
+  id: string;
+  /** 'global', or the host it is about. */
+  scope: string;
+  content: string;
+  source: 'chat' | 'manual';
+  createdAt: string;
+}
+
+export interface Schedule {
+  id: string;
+  conversationId: string;
+  title: string;
+  cron: string;
+  timezone: string;
+  kind: 'replay' | 'task';
+  cases: string[];
+  task: string;
+  enabled: boolean;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastStatus: 'running' | 'passed' | 'failed' | 'done' | null;
+  lastSummary: string;
+}
+
+/** Everything the assistant panel shows, across conversations. */
+export interface Inbox {
+  approvals: Approval[];
+  jobs: Job[];
+  memories: Memory[];
+  schedules: Schedule[];
+  /** Conversation titles by id. */
+  titles: Record<string, string>;
+}
+
 export interface ConversationInfo {
   id: string;
   kind: 'main' | 'side';
@@ -79,6 +153,10 @@ export interface ConversationDetail {
   messages: AgentMessage[];
   turns: AgentTurn[];
   live: { turnId: string; status: TurnStatus; reply: string; steps: AgentStep[] } | null;
+  /** Background work that is running or waiting. */
+  jobs: Job[];
+  /** Approvals still waiting for the user. */
+  approvals: Approval[];
   lastEventId: string;
 }
 
@@ -86,12 +164,25 @@ type EventBase = { id: string; conversationId: string };
 
 export type AgentEvent = EventBase &
   (
-    | { type: 'turn.start'; turnId: string; userMessageId: string; startedAt: string }
+    | {
+        type: 'turn.start';
+        turnId: string;
+        trigger: TurnTrigger;
+        label: string | null;
+        userMessageId: string | null;
+        message: AgentMessage | null;
+        clientId?: string;
+        startedAt: string;
+      }
+    | { type: 'message'; message: AgentMessage; clientId?: string }
+    | { type: 'job'; job: Job }
+    | { type: 'approval'; approval: Approval }
+    | { type: 'inbox' }
     | ({ type: 'status' } & TurnStatus)
     | { type: 'step'; step: AgentStep }
     | { type: 'reply.delta'; turnId: string; text: string }
     | { type: 'reply.reset'; turnId: string }
-    | { type: 'turn.end'; turnId: string; status: TurnState; stats: TurnStats; messageId: string | null }
+    | { type: 'turn.end'; turnId: string; status: TurnState; stats: TurnStats; messageId: string | null; suggestion: Suggestion | null }
     | { type: 'resync' }
   );
 
@@ -99,6 +190,9 @@ export type AgentEvent = EventBase &
 export interface TurnView {
   id: string;
   state: TurnState;
+  trigger: TurnTrigger;
+  label: string | null;
+  suggestion: Suggestion | null;
   status: TurnStatus | null;
   steps: AgentStep[];
   stepsLoaded: boolean;
@@ -109,11 +203,16 @@ export interface TurnView {
   endedAt: string | null;
 }
 
-/** One exchange in the chat: the user's message, the turn it started and the reply. */
+/** One exchange in the chat: what started it, the turn's card, what was said meanwhile, and the reply. */
 export interface ChatItem {
   /** Stable across the swap from the local message id to the stored one. */
   key: string;
-  message: AgentMessage;
+  /** Empty when a background task or a schedule started the turn. */
+  users: AgentMessage[];
   turn: TurnView | null;
+  /** Interjections and their quick answers, in order. */
+  extras: AgentMessage[];
   reply: string;
+  /** Set for a system line that belongs to no turn. */
+  notice: string | null;
 }

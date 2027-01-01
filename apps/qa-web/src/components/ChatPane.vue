@@ -1,16 +1,28 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Option, Select, Sender } from '@king-design/vue';
 import type { MessageSendPayload } from '@king-design/vue';
-import type { ChatItem } from '../types/agent';
+import type { Approval, ChatItem, Inbox, Job } from '../types/agent';
 import type { HarnessKind, ModelOption, QaSession } from '../types/qa';
 import { HARNESS_OPTIONS, QUICK_SCENARIOS } from '../utils/qaHelpers';
+import { formatElapsed } from '../utils/agentHelpers';
+import AgentIcon from './AgentIcon.vue';
+import AgentPanel from './AgentPanel.vue';
 import TurnStatusCard from './TurnStatusCard.vue';
 
 const props = defineProps<{
   sessions: QaSession[];
   activeSession: QaSession | null;
   items: ChatItem[];
+  /** Background work in this conversation. */
+  jobs: Job[];
+  /** Approvals that no status card shows. */
+  approvals: Approval[];
+  /** The turn waiting for the user in the live browser. */
+  takeoverTurnId: string | null;
+  inbox: Inbox;
+  inboxError: string | null;
+  pendingCount: number;
   targetUrl: string;
   harness: HarnessKind;
   model: string;
@@ -35,10 +47,47 @@ const emit = defineEmits<{
   resumeAfterTakeover: [];
   openReport: [];
   loadSteps: [turnId: string];
+  background: [turnId: string];
+  decide: [approvalId: string, approve: boolean];
+  stopJob: [id: string];
+  openPanel: [];
+  addMemory: [content: string, scope: string];
+  deleteMemory: [id: string];
+  setScheduleEnabled: [id: string, enabled: boolean];
+  runSchedule: [id: string];
+  deleteSchedule: [id: string];
 }>();
 
 const listRef = ref<HTMLElement | null>(null);
 const showAdvanced = ref(false);
+const showPanel = ref(false);
+
+// The Sender shows stop or send, never both: while a turn runs it is stop
+// until the user types something, which then joins the turn.
+const showStop = computed(() => props.isRunning && !props.draft.trim());
+const placeholder = computed(() =>
+  props.isRunning ? '干活时也能说话：提问、补充，或者换个方向' : '说说要做什么（Enter 发送，Shift+Enter 换行）',
+);
+
+const now = ref(Date.now());
+const ticker = setInterval(() => {
+  if (props.jobs.length) now.value = Date.now();
+}, 1000);
+onBeforeUnmount(() => clearInterval(ticker));
+
+function jobElapsed(j: Job): string {
+  return formatElapsed(now.value - Date.parse(j.createdAt));
+}
+
+function togglePanel(): void {
+  showPanel.value = !showPanel.value;
+  if (showPanel.value) emit('openPanel');
+}
+
+function goTo(conversationId: string): void {
+  showPanel.value = false;
+  emit('selectSession', conversationId);
+}
 
 const lastKey = computed(() => props.items[props.items.length - 1]?.key ?? '');
 
@@ -77,18 +126,13 @@ function confirmDelete(): void {
   }
 }
 
-// Follow the newest content: a new exchange, the streaming reply, the card's headline and log.
+// A new exchange brings the newest message into view. The list is laid out from the bottom
+// (.chat-scroll), so it follows a streaming reply by itself, and stays put for someone reading back.
 watch(
-  () => {
-    const last = props.items[props.items.length - 1];
-    const t = last?.turn;
-    return `${props.items.length}:${last?.reply.length ?? 0}:${t?.status?.headline ?? ''}:${t?.steps.length ?? 0}:${t?.state ?? ''}`;
-  },
+  () => `${props.activeSession?.id ?? ''}:${props.items.length}`,
   async () => {
     await nextTick();
-    if (listRef.value) {
-      listRef.value.scrollTop = listRef.value.scrollHeight;
-    }
+    if (listRef.value) listRef.value.scrollTop = 0;
   },
 );
 </script>
@@ -104,9 +148,8 @@ watch(
         <Select
           v-if="sessions.length > 0"
           size="small"
-          :width="156"
+          :width="128"
           :value="activeSession?.id ?? ''"
-          :disabled="isRunning"
           @update:value="onSessionSelect"
         >
           <Option
@@ -114,13 +157,13 @@ watch(
             :key="s.id"
             :value="s.id"
           >
-            {{ s.title }}
+            {{ s.title.replace(/^https?:\/\//, '') }}
           </Option>
         </Select>
         <button
           type="button"
           class="btn-secondary"
-          :disabled="isCreating || isRunning"
+          :disabled="isCreating"
           @click="emit('createSession')"
         >
           {{ isCreating ? '启动中…' : '+ 新会话' }}
@@ -135,8 +178,39 @@ watch(
         >
           删除
         </button>
+        <button
+          type="button"
+          class="panel-toggle"
+          :class="{ active: showPanel }"
+          :aria-expanded="showPanel"
+          aria-controls="agent-panel"
+          title="审批、后台任务、记忆和定时"
+          @click="togglePanel"
+        >
+          <AgentIcon name="layers" :size="15" />
+          <span class="sr-only">助手面板</span>
+          <span v-if="pendingCount" class="panel-badge">{{ pendingCount }}</span>
+        </button>
       </div>
     </header>
+
+    <AgentPanel
+      v-if="showPanel"
+      id="agent-panel"
+      :inbox="inbox"
+      :error="inboxError"
+      :active-id="activeSession?.id ?? null"
+      :target-url="targetUrl"
+      @close="showPanel = false"
+      @go-to="goTo"
+      @decide="(id, yes) => emit('decide', id, yes)"
+      @stop-job="(id) => emit('stopJob', id)"
+      @add-memory="(c, s) => emit('addMemory', c, s)"
+      @delete-memory="(id) => emit('deleteMemory', id)"
+      @set-schedule-enabled="(id, on) => emit('setScheduleEnabled', id, on)"
+      @run-schedule="(id) => emit('runSchedule', id)"
+      @delete-schedule="(id) => emit('deleteSchedule', id)"
+    />
 
     <div class="target-bar">
       <label class="target-label" for="qa-target-url">目标网址</label>
@@ -179,33 +253,81 @@ watch(
 
       <div v-else class="message-list">
         <template v-for="item in items" :key="item.key">
-          <article class="message-item user">
-            <div class="message-meta">
-              <span class="message-role">你</span>
-            </div>
-            <div class="message-bubble">{{ item.message.content }}</div>
-          </article>
-          <article class="message-item assistant">
-            <div class="message-meta">
-              <span class="message-role">Agent</span>
-            </div>
-            <TurnStatusCard
-              :turn="item.turn"
-              :latest="item.key === lastKey"
-              @expand="(id) => emit('loadSteps', id)"
-              @takeover-done="emit('resumeAfterTakeover')"
-            />
-            <div v-if="item.reply" class="message-bubble reply">{{ item.reply }}</div>
-            <div
-              v-if="item.key === lastKey && item.turn?.state === 'done' && activeSession?.report"
-              class="message-actions"
-            >
-              <button type="button" class="link-btn" @click="emit('openReport')">
-                查看结构化测试报告 →
-              </button>
-            </div>
-          </article>
+          <p v-if="item.notice" class="chat-notice">{{ item.notice }}</p>
+          <template v-else>
+            <article v-for="m in item.users" :key="m.id" class="message-item user">
+              <div class="message-meta">
+                <span class="message-role">你</span>
+              </div>
+              <div class="message-bubble">{{ m.content }}</div>
+            </article>
+            <p v-if="!item.users.length && item.turn?.label" class="chat-notice trigger">
+              <AgentIcon :name="item.turn.trigger === 'schedule' ? 'clock' : 'layers'" :size="12" />
+              {{ item.turn.label }}
+            </p>
+            <article class="message-item assistant">
+              <div class="message-meta">
+                <span class="message-role">Agent</span>
+              </div>
+              <TurnStatusCard
+                :turn="item.turn"
+                :latest="item.key === lastKey"
+                :takeover="!!item.turn && item.turn.id === takeoverTurnId"
+                @expand="(id) => emit('loadSteps', id)"
+                @takeover-done="emit('resumeAfterTakeover')"
+                @decide="(id, yes) => emit('decide', id, yes)"
+                @background="(id) => emit('background', id)"
+              />
+              <div
+                v-for="m in item.extras"
+                :key="m.id"
+                class="message-bubble extra"
+                :class="m.role === 'user' ? 'mine' : 'aside'"
+              >
+                {{ m.content }}
+              </div>
+              <div v-if="item.reply" class="message-bubble reply">{{ item.reply }}</div>
+              <div
+                v-if="item.key === lastKey && item.turn?.state === 'done' && (activeSession?.report || item.turn.suggestion)"
+                class="message-actions"
+              >
+                <button
+                  v-if="item.turn.suggestion"
+                  type="button"
+                  class="suggest-btn"
+                  :title="item.turn.suggestion.prompt"
+                  @click="emit('send', item.turn.suggestion.prompt)"
+                >
+                  {{ item.turn.suggestion.label }}
+                </button>
+                <button v-if="activeSession?.report" type="button" class="link-btn" @click="emit('openReport')">
+                  查看结构化测试报告 →
+                </button>
+              </div>
+            </article>
+          </template>
         </template>
+      </div>
+    </div>
+
+    <div v-if="approvals.length || jobs.length" class="work-strip">
+      <div v-for="a in approvals" :key="a.id" class="strip-row approval">
+        <AgentIcon name="shield" :size="14" />
+        <span class="strip-main">
+          <span class="strip-title">{{ a.summary }}</span>
+          <span class="strip-sub">{{ a.risk || '后台任务在等你同意' }}</span>
+        </span>
+        <button type="button" class="btn-secondary small" @click="emit('decide', a.id, false)">拒绝</button>
+        <button type="button" class="btn-primary small" @click="emit('decide', a.id, true)">同意</button>
+      </div>
+      <div v-for="j in jobs" :key="j.id" class="strip-row">
+        <span class="strip-spin" :class="{ still: j.state === 'queued' }" aria-hidden="true" />
+        <span class="strip-main">
+          <span class="strip-title">{{ j.title }}</span>
+          <span class="strip-sub">后台 · {{ j.headline }}</span>
+        </span>
+        <span class="strip-time">{{ jobElapsed(j) }}</span>
+        <button type="button" class="btn-ghost danger small" @click="emit('stopJob', j.id)">停止</button>
       </div>
     </div>
 
@@ -215,12 +337,12 @@ watch(
         width="100%"
         :maxHeight="200"
         uploadButton="none"
-        :generating="isRunning"
+        :generating="showStop"
         :loading="isCreating"
         :disabled="isCreating"
         :submitOnEnter="true"
         :clearOnSend="true"
-        placeholder="说说要做什么（Enter 发送，Shift+Enter 换行）"
+        :placeholder="placeholder"
         @update:value="(val: string) => emit('update:draft', val)"
         @messageSend="handleMessageSend"
         @stopGenerate="emit('stop')"

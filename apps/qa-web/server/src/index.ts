@@ -20,12 +20,22 @@ server.listen(cfg.port, cfg.host, () => {
   );
   const roles = agent.router.roles().map((r) => `${r.role}=${r.provider}/${r.model}`).join(', ');
   console.log(`[qa-bff] main agent models: ${roles}`);
+  agent.start();
+  // Finds out early whether each model answers and can call tools.
+  if (process.env.AGENT_PROBE_ON_START !== '0') {
+    void agent.router.probe().then((results) => {
+      for (const r of results) {
+        const state = !r.ok ? `not usable: ${r.error}` : !r.toolCalls ? 'answers, but did not call a tool' : r.tools === 'prompt' ? 'ok, tools through the prompt' : 'ok';
+        console.log(`[qa-bff] model ${r.role}=${r.provider}/${r.model} ${state} (${r.latencyMs} ms)`);
+      }
+    });
+  }
 });
 
 for (const sig of ['SIGINT', 'SIGTERM'] as const) {
   process.on(sig, () => {
     server.close(() => {
-      agent.store.close();
+      agent.close();
       process.exit(0);
     });
     // Open event streams would keep close() waiting.

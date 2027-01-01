@@ -1,14 +1,15 @@
-// The tools of the first phase: hand work to a sub-agent in the sandbox,
-// read the QA report, replay recorded cases, and switch to the strong model
-// for planning.
-import crypto from 'node:crypto';
-import { normalizeQaReport } from '../../core/harness.js';
-import { REPORT_DIR, buildReplayCommand, normalizeReplayReport, parseReplayRequest } from '../../core/replay.js';
-import type { HarnessKind, QaReport } from '../../types.js';
+// The sandbox tools: hand work to a sub-agent, read the QA report, replay
+// recorded cases, stop background work, and switch to the strong model for
+// planning.
+import type { HarnessKind } from '../../types.js';
+import type { JobHandle, JobManager } from '../jobs.js';
 import type { AgentStore } from '../store.js';
-import { runSubAgent, type SandboxBinding, type SandboxOps } from '../subagent.js';
+import type { SandboxBinding, SandboxOps } from '../subagent.js';
 import type { Conversation } from '../types.js';
-import type { ToolDef } from './registry.js';
+import type { ToolContext, ToolDef, ToolResult } from './registry.js';
+import { checkReplay, compactReport, readQaReport, replayWork, subAgentWork } from './work.js';
+
+export { compactReport } from './work.js';
 
 export interface SandboxResolver {
   /** The sandbox a conversation's work runs in. May create one. */
@@ -19,38 +20,66 @@ export interface BuiltinToolDeps {
   store: AgentStore;
   sandbox: SandboxOps;
   sandboxes: SandboxResolver;
+  jobs: JobManager;
+  /** Work running longer than this moves to the background. 0: never. */
+  backgroundAfterMs?: number;
 }
 
 const HARNESSES = new Set<HarnessKind>(['claude', 'codex', 'opencode']);
 
-function truncate(s: string, max: number): string {
-  return s.length <= max ? s : `${s.slice(0, max)}…`;
-}
-
-/** The report as the model reads it: short, capped, no paths it cannot use. */
-export function compactReport(r: QaReport): Record<string, unknown> {
-  return {
-    title: r.title,
-    status: r.status,
-    summary: truncate(r.summary, 1200),
-    cases: r.cases.slice(0, 30).map((c) => ({ name: c.name, status: c.status, detail: truncate(c.detail, 300), screenshot: !!c.screenshot })),
-    findings: r.findings.slice(0, 30).map((f) => ({ severity: f.severity, title: f.title, detail: truncate(f.detail, 400), screenshot: !!f.screenshot })),
-    artifactCount: r.artifacts.length,
-  };
-}
-
-async function readQaReport(sandbox: SandboxOps, sandboxId: string): Promise<QaReport | null> {
-  const file = await sandbox.readFileBytes(sandboxId, 'report.json').catch(() => null);
-  if (!file) return null;
+/** Host and path of the page under test, the key for "tested this again". */
+export function targetKey(url: string): string {
   try {
-    return normalizeQaReport(JSON.parse(file.bytes.toString('utf-8')));
+    const u = new URL(url);
+    return `${u.host}${u.pathname.replace(/\/+$/, '')}`;
   } catch {
-    return null;
+    return '';
+  }
+}
+
+/**
+ * Waits for a job in the foreground. It moves to the background when asked
+ * to (by the model or the user), when it has to wait in line, or when it
+ * runs long; the turn then ends and another one reports the result.
+ */
+async function settle(handle: JobHandle, ctx: ToolContext, opts: { background: boolean; afterMs: number }): Promise<ToolResult> {
+  const toBackground = (why: string): Promise<ToolResult> | ToolResult => {
+    if (!handle.detach()) return handle.done;
+    return {
+      ok: true,
+      background: true,
+      summary: handle.queued ? '已排队，在后台等前一个任务做完' : '转到后台继续',
+      content: {
+        background: true,
+        jobId: handle.job.id,
+        queued: handle.queued,
+        note: `${why}不要等它，也不要编结果：用一句话告诉用户你在后台继续，做完会在这里说。`,
+      },
+    };
+  };
+  if (handle.queued) return toBackground('沙箱里还有一个任务在跑，这个任务已经排队，轮到了会自动开始。');
+  if (opts.background) return toBackground('任务已在后台开始。');
+  let timer: NodeJS.Timeout | null = null;
+  const long = new Promise<'long'>((resolve) => {
+    if (opts.afterMs <= 0) return;
+    const check = (wait: number): void => {
+      // Never fold the card away while it waits for the user.
+      timer = setTimeout(() => (handle.awaitingUser() ? check(Math.min(opts.afterMs, 15_000)) : resolve('long')), wait);
+    };
+    check(opts.afterMs);
+  });
+  try {
+    const first = await Promise.race([handle.done.then(() => 'done' as const), long, ctx.backgroundRequested.then(() => 'asked' as const)]);
+    if (first === 'done') return await handle.done;
+    return await toBackground(first === 'asked' ? '用户把任务转到了后台。' : '任务跑得比较久，已经转到后台。');
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
 export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
-  const { store, sandbox, sandboxes } = deps;
+  const { store, sandbox, sandboxes, jobs } = deps;
+  const afterMs = deps.backgroundAfterMs ?? 5 * 60_000;
 
   const runInSandbox: ToolDef = {
     name: 'run_in_sandbox',
@@ -63,6 +92,10 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
       properties: {
         kind: { type: 'string', enum: ['qa', 'code'], description: 'qa：浏览器测试；code：改代码或跑测试' },
         task: { type: 'string', description: '给子 Agent 的完整任务描述' },
+        background: {
+          type: 'boolean',
+          description: '预计要好几分钟以上（全站巡检、多条流程），或用户说不用等时设为 true，任务在后台跑，做完再通知用户',
+        },
       },
       required: ['kind', 'task'],
     },
@@ -76,56 +109,19 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
       const pref = ctx.prefs.harness as HarnessKind | undefined;
       const harness: HarnessKind = pref && HARNESSES.has(pref) ? pref : kind === 'code' ? 'codex' : 'claude';
       const binding = await sandboxes.resolve(ctx.conversation);
-      if (kind === 'qa') {
-        // A report left by an earlier run must not be read as this run's.
-        await sandbox.deleteFile(binding.sandboxId, 'report.json').catch(() => undefined);
-      }
-      const conv = store.getConversation(ctx.conversation.id) ?? ctx.conversation;
-      const jobId = `job_${crypto.randomBytes(6).toString('hex')}`;
-      store.createJob({ id: jobId, turnId: ctx.turnId, sandboxId: binding.sandboxId, harness, processId: null, state: 'running' });
-      let res;
-      try {
-        res = await runSubAgent({
-          sandbox,
-          binding,
-          harness,
-          model: ctx.prefs.model,
-          task: String(args.task),
-          resumeId: conv.harnessSessions[harness],
-          ctx,
-          onProcess: (pid) => store.updateJob(jobId, { processId: pid }),
-        });
-      } catch (err) {
-        store.updateJob(jobId, { state: 'failed' });
-        throw err;
-      }
-      const ok = !res.stopped && (res.exitCode === 0 || res.exitCode === null);
-      store.updateJob(jobId, { state: res.stopped ? 'stopped' : ok ? 'done' : 'failed' });
-      if (res.harnessSessionId) {
-        const latest = store.getConversation(conv.id) ?? conv;
-        store.updateConversation(conv.id, { harnessSessions: { ...latest.harnessSessions, [harness]: res.harnessSessionId } });
-      }
-      const report = kind === 'qa' ? await readQaReport(sandbox, binding.sandboxId) : null;
-      const summary = report
-        ? `报告 ${report.status}：${report.cases.length} 条用例，${report.findings.length} 个问题`
-        : res.stopped
-          ? '子 Agent 已停止'
-          : `子 Agent 结束，退出码 ${res.exitCode ?? '未知'}`;
-      return {
-        ok,
-        summary,
-        needHuman: res.needHuman,
-        content: {
-          ok,
-          stopped: res.stopped,
-          exitCode: res.exitCode,
-          needHuman: res.needHuman ?? null,
-          steps: res.steps,
-          subAgentReply: truncate(res.finalText.trim(), 3000),
-          errors: res.errors.slice(-3).map((e) => truncate(e, 300)),
-          report: report ? compactReport(report) : null,
-        },
-      };
+      const handle = jobs.start({
+        conversation: ctx.conversation,
+        turnId: ctx.turnId,
+        sandboxId: binding.sandboxId,
+        kind,
+        title: typeof args.intent === 'string' && args.intent.trim() ? args.intent.trim() : String(args.task),
+        harness,
+        target: kind === 'qa' ? targetKey(binding.targetUrl) : '',
+        ctx,
+        run: (jobCtx, hooks) =>
+          subAgentWork({ store, sandbox, binding, kind, harness, model: ctx.prefs.model, task: String(args.task) }, jobCtx, hooks),
+      });
+      return settle(handle, ctx, { background: args.background === true, afterMs });
     },
   };
 
@@ -140,7 +136,14 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
     async run(_args, ctx) {
       const binding = await sandboxes.resolve(ctx.conversation);
       const report = await readQaReport(sandbox, binding.sandboxId);
-      if (!report) return { ok: true, summary: '还没有测试报告', content: { exists: false } };
+      if (!report) {
+        const running = jobs.active(ctx.conversation.id).some((j) => j.kind === 'qa');
+        return {
+          ok: true,
+          summary: '还没有测试报告',
+          content: { exists: false, ...(running ? { note: '有测试还在跑，报告在它结束时才写好。' } : {}) },
+        };
+      }
       return { ok: true, summary: `报告 ${report.status}`, content: { exists: true, report: compactReport(report) } };
     },
   };
@@ -154,6 +157,7 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
       properties: {
         cases: { type: 'array', items: { type: 'string' }, description: '用例名，留空表示全部' },
         repeat: { type: 'integer', description: '每个用例回放几次，1 到 20，默认 1' },
+        background: { type: 'boolean', description: '用例很多、要跑好几分钟时设为 true' },
       },
     },
     label: '回放',
@@ -162,71 +166,38 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
     target: (a) => (Array.isArray(a.cases) && a.cases.length ? a.cases.join('、') : '全部用例'),
     template: () => '回放录好的用例',
     async run(args, ctx) {
-      const input = parseReplayRequest({ cases: args.cases ?? [], repeat: args.repeat ?? 1 });
-      if (typeof input === 'string') return { ok: false, summary: input, content: { ok: false, error: input } };
+      const invalid = checkReplay(args.cases, args.repeat);
+      if (invalid) return { ok: false, summary: invalid, content: { ok: false, error: invalid } };
       const binding = await sandboxes.resolve(ctx.conversation);
-      const proc = await sandbox.startProcess(binding.sandboxId, buildReplayCommand(input), 'agent-replay');
-      binding.setRunning(proc.id);
-      ctx.subagentStarted();
-      const child = ctx.childStep({
-        label: '回放录制的用例',
-        chip: { name: 'browser', label: '浏览器', icon: 'browser', target: '回放录制的用例' },
+      const cases = (args.cases as string[] | undefined) ?? [];
+      const repeat = typeof args.repeat === 'number' ? args.repeat : 1;
+      const handle = jobs.start({
+        conversation: ctx.conversation,
+        turnId: ctx.turnId,
+        sandboxId: binding.sandboxId,
+        kind: 'replay',
+        title: cases.length ? `回放 ${cases.join('、')}` : '回放全部用例',
+        harness: 'replay',
+        ctx,
+        run: (jobCtx, hooks) => replayWork({ sandbox, binding, cases, repeat }, jobCtx, hooks),
       });
-      const onAbort = (): void => {
-        sandbox.killProcess(binding.sandboxId, proc.id).catch(() => undefined);
-      };
-      ctx.signal.addEventListener('abort', onAbort, { once: true });
-      let output = '';
-      let exitCode: number | null = null;
-      let stopped = false;
-      try {
-        exitCode = await sandbox.followProcessLogs(
-          binding.sandboxId,
-          proc.id,
-          (ev) => {
-            if ((ev.type === 'stdout' || ev.type === 'stderr') && ev.data) output = (output + ev.data).slice(-4000);
-          },
-          ctx.signal,
-        );
-      } catch (err) {
-        if (!ctx.signal.aborted) throw err;
-        stopped = true;
-      } finally {
-        ctx.signal.removeEventListener('abort', onAbort);
-        binding.setRunning(null);
-      }
-      const file = await sandbox.readFileBytes(binding.sandboxId, `${REPORT_DIR}/${input.reportFile}`).catch(() => null);
-      let report = null;
-      if (file) {
-        try {
-          report = normalizeReplayReport(input.reportFile, JSON.parse(file.bytes.toString('utf-8')));
-        } catch {
-          report = null;
-        }
-      }
-      const ok = !stopped && !!report?.ok;
-      ctx.endChildStep(child, ok, report ? `通过 ${report.passed}，失败 ${report.failed}` : undefined);
-      return {
-        ok,
-        summary: report ? `回放通过 ${report.passed}，失败 ${report.failed}` : stopped ? '回放已停止' : '回放没有生成报告',
-        content: report
-          ? {
-              ok: report.ok,
-              passed: report.passed,
-              failed: report.failed,
-              cases: report.cases,
-              failures: report.runs
-                .filter((r) => !r.ok)
-                .slice(0, 10)
-                .map((r) => ({
-                  case: r.case,
-                  run: r.run,
-                  error: truncate(r.error, 300),
-                  failedStep: r.steps.find((s) => !s.ok)?.action ?? null,
-                })),
-            }
-          : { ok: false, stopped, exitCode, output: truncate(output.trim(), 1500) },
-      };
+      return settle(handle, ctx, { background: args.background === true, afterMs });
+    },
+  };
+
+  const jobStop: ToolDef = {
+    name: 'job_stop',
+    description: '停掉一个后台任务。用户说不用跑了、先停掉后台那个时用。id 在“当前情况”的后台任务里。',
+    parameters: { type: 'object', properties: { id: { type: 'string', description: '后台任务的 id' } }, required: ['id'] },
+    label: '后台任务',
+    icon: 'stop',
+    risk: 'low',
+    template: () => '停掉后台任务',
+    async run(args, ctx) {
+      const job = jobs.active(ctx.conversation.id).find((j) => j.id === args.id);
+      if (!job) return { ok: false, summary: '没有这个后台任务', content: { ok: false, error: '没有在跑的这个任务，可能已经结束了。' } };
+      jobs.stop(job.id);
+      return { ok: true, summary: `停掉：${job.title}`, content: { ok: true, stopped: job.title } };
     },
   };
 
@@ -252,5 +223,5 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
     },
   };
 
-  return [runInSandbox, reportRead, replayRun, plan];
+  return [runInSandbox, reportRead, replayRun, jobStop, plan];
 }

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import type { AgentStep, StatusPhase, TurnView } from '../types/agent';
+import { formatElapsed } from '../utils/agentHelpers';
 import AgentIcon from './AgentIcon.vue';
 
 // The one status message of a turn. While the turn runs it shows what the
@@ -11,13 +12,17 @@ import AgentIcon from './AgentIcon.vue';
 const props = defineProps<{
   /** null while the message is on its way and the turn has not started yet. */
   turn: TurnView | null;
-  /** The newest turn: only it offers the "我已完成" button. */
+  /** The newest turn. */
   latest: boolean;
+  /** This turn waits for the user in the live browser: offer the "我已完成" button. */
+  takeover: boolean;
 }>();
 
 const emit = defineEmits<{
   expand: [turnId: string];
   takeoverDone: [];
+  decide: [approvalId: string, approve: boolean];
+  background: [turnId: string];
 }>();
 
 const open = ref(false);
@@ -40,18 +45,31 @@ const headline = computed(() => {
 });
 const chip = computed(() => (running.value && (phase.value === 'tool' || phase.value === 'subagent') ? (props.turn?.status?.tool ?? null) : null));
 const chipKey = computed(() => (chip.value ? `${chip.value.name}:${chip.value.target ?? ''}` : ''));
-const waitingButton = computed(() => props.latest && phase.value === 'waiting' && props.turn?.state === 'needs_human');
-
-function formatElapsed(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
-  if (total < 60) return `${total} 秒`;
-  return `${Math.floor(total / 60)} 分 ${total % 60} 秒`;
+const waitingButton = computed(() => props.takeover && phase.value === 'waiting' && props.turn?.state === 'needs_human');
+/** The approval this card asks for, while the turn runs. */
+const approval = computed(() => {
+  const w = props.turn?.status?.waiting;
+  return running.value && phase.value === 'waiting' && w?.kind === 'approval' ? w : null;
+});
+// Against double clicks; comes back if the answer never got through.
+const deciding = ref(false);
+function decide(approve: boolean): void {
+  if (!approval.value || deciding.value) return;
+  deciding.value = true;
+  setTimeout(() => (deciding.value = false), 3000);
+  emit('decide', approval.value.approvalId, approve);
 }
+
+const elapsedMs = computed(() => {
+  const started = Date.parse(props.turn?.startedAt ?? '');
+  return Number.isFinite(started) ? Math.max(0, now.value - started) : 0;
+});
+/** Long sandbox work can go to the background; short work is not worth a button. */
+const canBackground = computed(() => running.value && phase.value === 'subagent' && elapsedMs.value > 30_000);
 
 const meta = computed(() => {
   if (!running.value || !props.turn) return '';
-  const started = Date.parse(props.turn.startedAt);
-  const elapsed = Number.isFinite(started) ? now.value - started : 0;
+  const elapsed = elapsedMs.value;
   const step = props.turn.status?.step ?? 0;
   return step > 0 ? `第 ${step} 步 · ${formatElapsed(elapsed)}` : formatElapsed(elapsed);
 });
@@ -65,7 +83,7 @@ const indicator = computed(() => {
     case 'stopped':
       return 'stop';
     case 'waiting':
-      return 'alert';
+      return props.turn?.status?.waiting?.kind === 'approval' ? 'shield' : 'alert';
     default:
       return chip.value?.icon ?? 'agent';
   }
@@ -123,12 +141,26 @@ function offset(s: AgentStep): string {
   return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m${sec % 60}s`;
 }
 
+const TOOL_ICONS: Record<string, string> = {
+  run_in_sandbox: 'agent',
+  report_read: 'report',
+  replay_run: 'replay',
+  plan: 'plan',
+  job_stop: 'stop',
+  memory_save: 'memory',
+  memory_forget: 'memory',
+  schedule_create: 'clock',
+  schedule_cancel: 'clock',
+  ask_approval: 'shield',
+};
+
 function stepIcon(s: AgentStep): string {
   if (s.kind === 'say') return 'say';
   if (s.kind === 'model') return 'model';
   if (s.kind === 'error') return 'x';
+  if (s.kind === 'approval') return 'shield';
   if (s.kind === 'subagent') return s.tool ?? 'tool';
-  return s.tool === 'run_in_sandbox' ? 'agent' : s.tool === 'report_read' ? 'report' : s.tool === 'replay_run' ? 'replay' : s.tool === 'plan' ? 'plan' : 'tool';
+  return TOOL_ICONS[s.tool ?? ''] ?? 'tool';
 }
 
 function stepState(s: AgentStep): 'run' | 'ok' | 'fail' | 'none' {
@@ -177,6 +209,15 @@ function stepState(s: AgentStep): 'run' | 'ok' | 'fail' | 'none' {
     <div v-if="waitingButton" class="turn-actions">
       <span class="turn-actions-hint">在右侧浏览器里处理好以后：</span>
       <button type="button" class="btn-primary small" @click="emit('takeoverDone')">我已完成</button>
+    </div>
+
+    <div v-if="approval" class="turn-actions">
+      <span class="turn-actions-hint">{{ approval.risk || '同意只对这一件事、这一次有效' }}</span>
+      <button type="button" class="btn-secondary small" :disabled="deciding" @click="decide(false)">拒绝</button>
+      <button type="button" class="btn-primary small" :disabled="deciding" @click="decide(true)">同意</button>
+    </div>
+    <div v-else-if="canBackground && turn" class="turn-actions quiet">
+      <button type="button" class="turn-link" @click="emit('background', turn.id)">不等了，转到后台</button>
     </div>
 
     <ol v-if="open && turn" class="turn-log">
@@ -436,9 +477,34 @@ function stepState(s: AgentStep): 'run' | 'ok' | 'fail' | 'none' {
   color: var(--warn);
 }
 
-.btn-primary.small {
-  padding: 4px 12px;
+.turn-actions-hint {
+  flex: 1;
+  min-width: 0;
+}
+
+.turn-actions.quiet {
+  padding-bottom: 8px;
+}
+
+.turn-link {
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  font: inherit;
   font-size: 12px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.turn-link:hover {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.turn-actions .small {
+  flex: none;
+  height: 28px;
+  padding: 0 14px;
 }
 
 .turn-log {
