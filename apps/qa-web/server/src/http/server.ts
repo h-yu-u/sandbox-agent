@@ -17,8 +17,10 @@ import {
   parseReplayRequest,
   summarizeCase,
 } from '../core/replay.js';
+import type { AgentRouteHandler } from '../agent/http.js';
 import type { SandboxClient } from '../services/sandboxClient.js';
 import type { SessionStore } from '../services/sessionStore.js';
+import { readJsonBody, sendError, sendJson } from './util.js';
 import type {
   ChatMessage,
   HarnessKind,
@@ -32,40 +34,6 @@ import type {
 } from '../types.js';
 
 const VALID_HARNESSES = new Set<HarnessKind>(['claude', 'codex', 'opencode']);
-
-function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
-  const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
-  });
-  res.end(body);
-}
-
-function sendError(res: http.ServerResponse, status: number, message: string): void {
-  sendJson(res, status, { error: message });
-}
-
-async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > 1_000_000) {
-      throw new Error('Request body too large');
-    }
-    chunks.push(buf);
-  }
-  if (chunks.length === 0) return {};
-  const text = Buffer.concat(chunks).toString('utf-8').trim();
-  if (!text) return {};
-  const parsed: unknown = JSON.parse(text);
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new Error('Request body must be a JSON object');
-  }
-  return parsed as Record<string, unknown>;
-}
 
 // Only images are rendered inline. Anything else an agent wrote (HTML, SVG,
 // scripts) is served as a download so it can never run on the BFF's origin.
@@ -150,10 +118,18 @@ function pickInitialModel(harness: HarnessKind, models: QaSession['models']): st
   return ids[0] ?? 'deepseek/deepseek-flash';
 }
 
+/** Optional parts mounted beside the QA routes: the main agent's API and its hooks. */
+export interface QaServerExtras {
+  agentRoutes?: AgentRouteHandler;
+  onSessionDeleted?(sessionId: string): void;
+  onSessionStop?(sessionId: string): void;
+}
+
 export function createQaServer(
   cfg: AppConfig,
   sandbox: SandboxClient,
   store: SessionStore,
+  extras: QaServerExtras = {},
 ): http.Server {
   const activeAbort = new Map<string, AbortController>();
   // Sessions with a chat between its 409 check and its end. Claimed
@@ -261,6 +237,10 @@ export function createQaServer(
         return;
       }
 
+      if (extras.agentRoutes && (await extras.agentRoutes(req, res, urlObj))) {
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/sessions') {
         sendJson(res, 200, { sessions: store.list() });
         return;
@@ -339,6 +319,7 @@ export function createQaServer(
       }
 
       if (method === 'DELETE' && rest === '') {
+        extras.onSessionDeleted?.(sessionId);
         activeAbort.get(sessionId)?.abort();
         activeAbort.delete(sessionId);
         try {
@@ -381,6 +362,7 @@ export function createQaServer(
       }
 
       if (method === 'POST' && rest === '/stop') {
+        extras.onSessionStop?.(sessionId);
         const procId = session.runningProcessId;
         activeAbort.get(sessionId)?.abort();
         activeAbort.delete(sessionId);
@@ -582,6 +564,18 @@ export function createQaServer(
         const step: TimelineStep = {
           id: `${assistantMsg.id}_s${stepCounter}`,
           ...st,
+          timestamp: new Date().toISOString(),
+        };
+        assistantMsg.steps.push(step);
+        writeSse(res, { type: 'step', step });
+      }
+      for (const say of parsed.says ?? []) {
+        if (say.needHuman) continue;
+        stepCounter += 1;
+        const step: TimelineStep = {
+          id: `${assistantMsg.id}_s${stepCounter}`,
+          kind: 'info',
+          title: say.text,
           timestamp: new Date().toISOString(),
         };
         assistantMsg.steps.push(step);

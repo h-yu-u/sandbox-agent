@@ -1,13 +1,16 @@
 <script setup lang="ts">
-import { nextTick, ref, watch } from 'vue';
+import { computed, nextTick, ref, watch } from 'vue';
 import { Option, Select, Sender } from '@king-design/vue';
 import type { MessageSendPayload } from '@king-design/vue';
+import type { ChatItem } from '../types/agent';
 import type { HarnessKind, ModelOption, QaSession } from '../types/qa';
 import { HARNESS_OPTIONS, QUICK_SCENARIOS } from '../utils/qaHelpers';
+import TurnStatusCard from './TurnStatusCard.vue';
 
 const props = defineProps<{
   sessions: QaSession[];
   activeSession: QaSession | null;
+  items: ChatItem[];
   targetUrl: string;
   harness: HarnessKind;
   model: string;
@@ -15,7 +18,6 @@ const props = defineProps<{
   draft: string;
   isCreating: boolean;
   isRunning: boolean;
-  needHumanReason: string | null;
   errorMessage: string | null;
 }>();
 
@@ -32,14 +34,13 @@ const emit = defineEmits<{
   stop: [];
   resumeAfterTakeover: [];
   openReport: [];
+  loadSteps: [turnId: string];
 }>();
 
 const listRef = ref<HTMLElement | null>(null);
-const expandedSteps = ref<Record<string, boolean>>({});
+const showAdvanced = ref(false);
 
-function toggleSteps(msgId: string): void {
-  expandedSteps.value[msgId] = !expandedSteps.value[msgId];
-}
+const lastKey = computed(() => props.items[props.items.length - 1]?.key ?? '');
 
 function handleMessageSend(payload: MessageSendPayload): void {
   const text = (payload?.value ?? '').trim();
@@ -76,11 +77,12 @@ function confirmDelete(): void {
   }
 }
 
+// Follow the newest content: a new exchange, the streaming reply, the card's headline and log.
 watch(
   () => {
-    const msgs = props.activeSession?.messages ?? [];
-    const last = msgs[msgs.length - 1];
-    return `${msgs.length}:${last?.content.length ?? 0}:${last?.steps.length ?? 0}`;
+    const last = props.items[props.items.length - 1];
+    const t = last?.turn;
+    return `${props.items.length}:${last?.reply.length ?? 0}:${t?.status?.headline ?? ''}:${t?.steps.length ?? 0}:${t?.state ?? ''}`;
   },
   async () => {
     await nextTick();
@@ -154,26 +156,11 @@ watch(
       <span>{{ errorMessage }}</span>
     </div>
 
-    <div v-if="needHumanReason" class="takeover-banner" role="status">
-      <div class="takeover-text">
-        <strong>需要你在右侧浏览器接管</strong>
-        <p>{{ needHumanReason }}</p>
-      </div>
-      <button
-        type="button"
-        class="btn-primary"
-        :disabled="isRunning"
-        @click="emit('resumeAfterTakeover')"
-      >
-        我已完成，继续执行
-      </button>
-    </div>
-
     <div ref="listRef" class="chat-scroll">
-      <div v-if="!activeSession || activeSession.messages.length === 0" class="empty-chat">
-        <p class="empty-title">用自然语言描述要测试的页面和流程</p>
+      <div v-if="items.length === 0" class="empty-chat">
+        <p class="empty-title">直接说要做什么，比如“帮我测一下登录页”</p>
         <p class="empty-sub">
-          Agent 会在右侧真实 Chromium 中自动执行、截图存证并生成报告；遇到登录或验证码时可随时点击画面接管。
+          主 Agent 先回你；需要动手时，它会派子 Agent 在右侧真实浏览器里跑，过程显示在一条实时状态消息里。遇到登录或验证码时可以随时点击画面接管。
         </p>
         <div class="scenario-grid">
           <button
@@ -191,64 +178,34 @@ watch(
       </div>
 
       <div v-else class="message-list">
-        <article
-          v-for="msg in activeSession.messages"
-          :key="msg.id"
-          class="message-item"
-          :class="msg.role"
-        >
-          <div class="message-meta">
-            <span class="message-role">{{ msg.role === 'user' ? '你' : 'QA Agent' }}</span>
-            <span v-if="msg.role === 'assistant' && msg.harness" class="meta-chip">
-              {{ msg.harness }} · {{ msg.model }}
-            </span>
-            <span v-if="msg.status === 'streaming'" class="status-tag running">执行中</span>
-            <span v-else-if="msg.status === 'needs_human'" class="status-tag warn">等待接管</span>
-            <span v-else-if="msg.status === 'error'" class="status-tag error">异常</span>
-            <span v-else-if="msg.status === 'stopped'" class="status-tag muted">已停止</span>
-          </div>
-
-          <div v-if="msg.role === 'assistant' && msg.steps.length > 0" class="steps-box">
-            <button
-              type="button"
-              class="steps-toggle"
-              @click="toggleSteps(msg.id)"
+        <template v-for="item in items" :key="item.key">
+          <article class="message-item user">
+            <div class="message-meta">
+              <span class="message-role">你</span>
+            </div>
+            <div class="message-bubble">{{ item.message.content }}</div>
+          </article>
+          <article class="message-item assistant">
+            <div class="message-meta">
+              <span class="message-role">Agent</span>
+            </div>
+            <TurnStatusCard
+              :turn="item.turn"
+              :latest="item.key === lastKey"
+              @expand="(id) => emit('loadSteps', id)"
+              @takeover-done="emit('resumeAfterTakeover')"
+            />
+            <div v-if="item.reply" class="message-bubble reply">{{ item.reply }}</div>
+            <div
+              v-if="item.key === lastKey && item.turn?.state === 'done' && activeSession?.report"
+              class="message-actions"
             >
-              <span>执行轨迹（{{ msg.steps.length }} 步）</span>
-              <span>{{ expandedSteps[msg.id] ? '收起' : '展开' }}</span>
-            </button>
-            <ul v-if="expandedSteps[msg.id] || msg.status === 'streaming'" class="steps-list">
-              <li
-                v-for="step in msg.steps"
-                :key="step.id"
-                class="step-row"
-                :class="step.kind"
-              >
-                <span class="step-dot" />
-                <div class="step-body">
-                  <div class="step-title">{{ step.title }}</div>
-                  <code v-if="step.detail && expandedSteps[msg.id]" class="step-detail">{{ step.detail }}</code>
-                </div>
-              </li>
-            </ul>
-          </div>
-
-          <div v-if="msg.content" class="message-bubble">
-            {{ msg.content }}
-          </div>
-          <div v-else-if="msg.status === 'streaming'" class="message-bubble typing">
-            正在驱动浏览器并分析页面…
-          </div>
-
-          <div
-            v-if="msg.role === 'assistant' && msg.status === 'done' && activeSession.report"
-            class="message-actions"
-          >
-            <button type="button" class="link-btn" @click="emit('openReport')">
-              查看结构化测试报告 →
-            </button>
-          </div>
-        </article>
+              <button type="button" class="link-btn" @click="emit('openReport')">
+                查看结构化测试报告 →
+              </button>
+            </div>
+          </article>
+        </template>
       </div>
     </div>
 
@@ -263,46 +220,60 @@ watch(
         :disabled="isCreating"
         :submitOnEnter="true"
         :clearOnSend="true"
-        placeholder="描述要执行的浏览器测试或流程（Enter 发送，Shift+Enter 换行）"
+        placeholder="说说要做什么（Enter 发送，Shift+Enter 换行）"
         @update:value="(val: string) => emit('update:draft', val)"
         @messageSend="handleMessageSend"
         @stopGenerate="emit('stop')"
       >
         <template #configure>
           <div class="sender-config-bar">
-            <Select
-              size="small"
-              :width="128"
-              :position="{ my: 'left bottom-8', at: 'left top' }"
-              :value="harness"
-              :disabled="isRunning"
-              @update:value="onHarnessSelect"
+            <button
+              type="button"
+              class="adv-toggle"
+              :class="{ active: showAdvanced }"
+              :aria-expanded="showAdvanced"
+              @click="showAdvanced = !showAdvanced"
             >
-              <Option
-                v-for="opt in HARNESS_OPTIONS"
-                :key="opt.value"
-                :value="opt.value"
+              高级设置
+            </button>
+            <template v-if="showAdvanced">
+              <Select
+                size="small"
+                :width="120"
+                :position="{ my: 'left bottom-8', at: 'left top' }"
+                :value="harness"
+                :disabled="isRunning"
+                title="派活时用哪个子 Agent"
+                @update:value="onHarnessSelect"
               >
-                {{ opt.label }}
-              </Option>
-            </Select>
-            <Select
-              size="small"
-              :width="196"
-              :position="{ my: 'left bottom-8', at: 'left top' }"
-              :filterable="true"
-              :value="model"
-              :disabled="isRunning"
-              @update:value="onModelSelect"
-            >
-              <Option
-                v-for="m in models"
-                :key="m.id"
-                :value="m.id"
+                <Option
+                  v-for="opt in HARNESS_OPTIONS"
+                  :key="opt.value"
+                  :value="opt.value"
+                >
+                  {{ opt.label }}
+                </Option>
+              </Select>
+              <Select
+                size="small"
+                :width="180"
+                :position="{ my: 'left bottom-8', at: 'left top' }"
+                :filterable="true"
+                :value="model"
+                :disabled="isRunning"
+                title="子 Agent 用的模型"
+                @update:value="onModelSelect"
               >
-                {{ m.id }}
-              </Option>
-            </Select>
+                <Option
+                  v-for="m in models"
+                  :key="m.id"
+                  :value="m.id"
+                >
+                  {{ m.id }}
+                </Option>
+              </Select>
+            </template>
+            <span v-else class="adv-hint">主 Agent 会自己决定是直接回答还是派子 Agent 干活</span>
           </div>
         </template>
       </Sender>
