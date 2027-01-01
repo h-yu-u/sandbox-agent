@@ -1,0 +1,139 @@
+// Runs a coding harness (Claude Code, Codex, OpenCode) in the sandbox as a
+// sub-agent. Its tool calls become child steps, its `agent-say` calls become
+// the status headline, and its final text comes back to the main agent as
+// material: the sub-agent never talks to the user directly.
+import { buildHarnessCommand, buildPromptWithContext, parseHarnessJsonLine, type StepIcon } from '../core/harness.js';
+import type { SandboxClient } from '../services/sandboxClient.js';
+import type { HarnessKind } from '../types.js';
+import type { ToolContext } from './tools/registry.js';
+
+export type SandboxOps = Pick<
+  SandboxClient,
+  'startProcess' | 'followProcessLogs' | 'killProcess' | 'readFileBytes' | 'deleteFile' | 'listFiles'
+>;
+
+/** Where a conversation's sandbox work runs, and how to tell the QA session it is busy. */
+export interface SandboxBinding {
+  sandboxId: string;
+  targetUrl: string;
+  setRunning(processId: string | null): void;
+}
+
+export const CHIP_LABELS: Record<StepIcon, string> = {
+  browser: '浏览器',
+  terminal: '终端',
+  file: '文件',
+  search: '搜索',
+  tool: '工具',
+};
+
+/** Repeated in every task, because a sub-agent forgets the SOP on long runs. */
+export const SUBAGENT_SPEAKING_RULES =
+  '说话要求：进入新页面或新阶段、发现问题、改计划或卡住时，先运行 agent-say "一句人话" 告诉用户你在做什么，不写命令名。' +
+  '需要人工处理（登录、验证码、二次认证、支付）时运行 agent-say --need-human "要用户做什么"，然后停下。';
+
+export interface SubAgentInput {
+  sandbox: SandboxOps;
+  binding: SandboxBinding;
+  harness: HarnessKind;
+  model?: string;
+  task: string;
+  resumeId?: string;
+  ctx: ToolContext;
+  onProcess?(processId: string): void;
+}
+
+export interface SubAgentResult {
+  exitCode: number | null;
+  finalText: string;
+  harnessSessionId?: string;
+  needHuman?: string;
+  errors: string[];
+  stopped: boolean;
+  steps: number;
+}
+
+export async function runSubAgent(input: SubAgentInput): Promise<SubAgentResult> {
+  const { sandbox, binding, harness, ctx } = input;
+  const prompt = buildPromptWithContext(`${input.task.trim()}\n\n${SUBAGENT_SPEAKING_RULES}`, binding.targetUrl);
+  const cmd = buildHarnessCommand({ harness, prompt, model: input.model, harnessSessionId: input.resumeId });
+  const proc = await sandbox.startProcess(binding.sandboxId, cmd, `agent-${harness}`);
+  input.onProcess?.(proc.id);
+  binding.setRunning(proc.id);
+  ctx.subagentStarted();
+
+  const result: SubAgentResult = { exitCode: null, finalText: '', errors: [], stopped: false, steps: 0 };
+  let openStep: string | null = null;
+  const closeOpen = (ok: boolean, detail?: string): void => {
+    if (openStep) ctx.endChildStep(openStep, ok, detail);
+    openStep = null;
+  };
+
+  const onAbort = (): void => {
+    sandbox.killProcess(binding.sandboxId, proc.id).catch(() => undefined);
+  };
+  ctx.signal.addEventListener('abort', onAbort, { once: true });
+
+  const handleLine = (line: string): void => {
+    const parsed = parseHarnessJsonLine(harness, line);
+    if (parsed.harnessSessionId) result.harnessSessionId = parsed.harnessSessionId;
+    for (const say of parsed.says ?? []) {
+      if (say.needHuman) continue;
+      ctx.say(say.text);
+    }
+    for (const st of parsed.steps) {
+      if (st.kind === 'tool_call') {
+        closeOpen(true);
+        const icon = (st.icon ?? 'tool') as StepIcon;
+        const label = CHIP_LABELS[icon] ?? CHIP_LABELS.tool;
+        openStep = ctx.childStep({
+          label: st.title,
+          detail: st.detail,
+          chip: { name: icon, label, icon, target: st.target ? `${st.title} ${st.target}` : st.title },
+        });
+        result.steps += 1;
+      } else if (st.kind === 'error') {
+        const detail = st.detail ? `${st.title}：${st.detail}` : st.title;
+        closeOpen(false, detail);
+        result.errors.push(detail);
+        if (result.errors.length > 20) result.errors.shift();
+      }
+    }
+    if (parsed.textDelta) result.finalText += parsed.textDelta;
+    if (parsed.finalText) result.finalText = parsed.finalText;
+    if (parsed.needHumanReason) {
+      result.needHuman = parsed.needHumanReason;
+      ctx.needHuman(parsed.needHumanReason);
+    }
+    if (parsed.errorMessage) result.errors.push(parsed.errorMessage);
+  };
+
+  let buf = '';
+  try {
+    result.exitCode = await sandbox.followProcessLogs(
+      binding.sandboxId,
+      proc.id,
+      (ev) => {
+        if (ev.type !== 'stdout' || !ev.data) return;
+        buf += ev.data;
+        let nl: number;
+        while ((nl = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, nl);
+          buf = buf.slice(nl + 1);
+          handleLine(line);
+        }
+      },
+      ctx.signal,
+    );
+    if (buf.trim()) handleLine(buf);
+    closeOpen(result.exitCode === 0 || result.exitCode === null);
+  } catch (err) {
+    closeOpen(false);
+    if (!ctx.signal.aborted) throw err;
+    result.stopped = true;
+  } finally {
+    ctx.signal.removeEventListener('abort', onAbort);
+    binding.setRunning(null);
+  }
+  return result;
+}

@@ -31,7 +31,7 @@ RUN --mount=type=secret,id=build_ca,required=false,mode=0444 \
     build_net_cleanup
 
 COPY images/sandbox-harness/rootfs/ /
-RUN chmod +x /usr/local/bin/sync-magpie-config /usr/local/bin/harness-entrypoint.sh /usr/local/bin/qa-browser && \
+RUN chmod +x /usr/local/bin/sync-magpie-config /usr/local/bin/harness-entrypoint.sh /usr/local/bin/qa-browser /usr/local/bin/agent-say && \
     mkdir -p /home/agent/.claude /home/agent/.codex /home/agent/.config/opencode && \
     ln -sf /etc/sandbox-harness/qa-sop.md /home/agent/.claude/CLAUDE.md && \
     ln -sf /etc/sandbox-harness/qa-sop.md /home/agent/.codex/AGENTS.md && \

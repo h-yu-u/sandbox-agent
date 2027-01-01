@@ -39,6 +39,9 @@ export interface TimelineStep {
   kind: 'thinking' | 'tool_call' | 'tool_result' | 'need_human' | 'info' | 'error';
   title: string;
   detail?: string;
+  /** Chip icon and target for the status card (browser, terminal, file…). */
+  icon?: string;
+  target?: string;
   timestamp: string;
 }
 

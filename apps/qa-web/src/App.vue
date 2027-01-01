@@ -15,6 +15,7 @@ const studio = useQaStudio();
       <ChatPane
         :sessions="studio.sessions.value"
         :active-session="studio.activeSession.value"
+        :items="studio.chatItems.value"
         :target-url="studio.targetUrlInput.value"
         :harness="studio.selectedHarness.value"
         :model="studio.selectedModel.value"
@@ -22,8 +23,7 @@ const studio = useQaStudio();
         :draft="studio.draft.value"
         :is-creating="studio.isCreatingSession.value"
         :is-running="studio.isRunning.value || studio.isReplaying.value"
-        :need-human-reason="studio.activeNeedHuman.value"
-        :error-message="studio.errorMessage.value"
+        :error-message="studio.chatError.value"
         @update:target-url="(v) => (studio.targetUrlInput.value = v)"
         @update:harness="(v) => (studio.selectedHarness.value = v)"
         @update:model="(v) => (studio.selectedModel.value = v)"
@@ -36,6 +36,7 @@ const studio = useQaStudio();
         @stop="studio.stopRun"
         @resume-after-takeover="studio.resumeAfterTakeover"
         @open-report="studio.switchRightTab('report')"
+        @load-steps="studio.loadSteps"
       />
       <WorkspacePane
         :session="studio.activeSession.value"
