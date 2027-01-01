@@ -1,15 +1,9 @@
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import * as api from '../services/qaApi';
-import type {
-  ChatMessage,
-  HarnessKind,
-  HealthResponse,
-  QaSession,
-  StreamEvent,
-  WorkspaceFileEntry,
-} from '../types/qa';
+import type { HarnessKind, HealthResponse, QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
+import { useAgentChat } from './useAgentChat';
 
-export type RightTab = 'browser' | 'report' | 'dev';
+export type RightTab = 'browser' | 'report' | 'replay' | 'dev';
 
 export function useQaStudio() {
   const health = ref<HealthResponse | null>(null);
@@ -21,26 +15,35 @@ export function useQaStudio() {
   const draft = ref('');
   const activeTab = ref<RightTab>('browser');
   const workspaceFiles = ref<WorkspaceFileEntry[]>([]);
+  const replay = ref<ReplayOverview | null>(null);
+  const replayOutput = ref('');
+  const isLoadingReplay = ref(false);
+  const isReplaying = ref(false);
 
   const isLoadingInit = ref(true);
   const isCreatingSession = ref(false);
-  const isRunning = ref(false);
   const isRefreshingReport = ref(false);
   const errorMessage = ref<string | null>(null);
 
-  let streamAbort: AbortController | null = null;
+  // The chat goes to the main agent: one conversation per QA session (same id).
+  const agent = useAgentChat({
+    onTurnEnd: () => {
+      void refreshReport();
+      if (activeTab.value === 'dev') void refreshFiles();
+    },
+  });
+  const isRunning = computed(() => agent.isRunning.value);
+  const chatError = computed(() => errorMessage.value ?? agent.error.value);
 
   const activeSession = computed<QaSession | null>(
     () => sessions.value.find((s) => s.id === activeSessionId.value) ?? null,
   );
 
-  const activeNeedHuman = computed<string | null>(() => {
-    const msgs = activeSession.value?.messages ?? [];
-    const last = msgs[msgs.length - 1];
-    if (last?.role === 'assistant' && last.status === 'needs_human') {
-      return last.needHumanReason || '请在右侧浏览器完成人工操作后点击继续。';
-    }
-    return null;
+  const activeNeedHuman = computed<string | null>(() => agent.waitingReason.value);
+
+  // A takeover request brings the live browser to the front.
+  watch(activeNeedHuman, (reason) => {
+    if (reason) activeTab.value = 'browser';
   });
 
   const availableModels = computed(() => {
@@ -80,6 +83,7 @@ export function useQaStudio() {
       if (list.length > 0) {
         activeSessionId.value = list[0].id;
         syncControlsFromSession(list[0]);
+        void agent.open(list[0].id);
       }
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '无法连接 QA 服务';
@@ -89,15 +93,20 @@ export function useQaStudio() {
   }
 
   async function selectSession(sessionId: string): Promise<void> {
-    if (isRunning.value) return;
+    if (isRunning.value || isReplaying.value) return;
     errorMessage.value = null;
     activeSessionId.value = sessionId;
+    replay.value = null;
+    replayOutput.value = '';
+    void agent.open(sessionId);
     try {
       const fresh = await api.getSession(sessionId);
       upsertSession(fresh);
       syncControlsFromSession(fresh);
       if (activeTab.value === 'dev') {
         await refreshFiles();
+      } else if (activeTab.value === 'replay') {
+        await refreshReplay();
       }
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '加载会话失败';
@@ -118,6 +127,7 @@ export function useQaStudio() {
       activeSessionId.value = created.id;
       syncControlsFromSession(created);
       activeTab.value = 'browser';
+      await agent.open(created.id);
       return created;
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '创建测试沙箱失败';
@@ -135,6 +145,7 @@ export function useQaStudio() {
       if (activeSessionId.value === sessionId) {
         activeSessionId.value = sessions.value[0]?.id ?? null;
         syncControlsFromSession(activeSession.value);
+        void agent.open(activeSessionId.value);
       }
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '删除会话失败';
@@ -154,7 +165,7 @@ export function useQaStudio() {
 
   async function sendPrompt(promptText: string): Promise<void> {
     const trimmed = promptText.trim();
-    if (!trimmed || isRunning.value) return;
+    if (!trimmed || isRunning.value || isReplaying.value) return;
     errorMessage.value = null;
 
     let session = activeSession.value;
@@ -162,104 +173,24 @@ export function useQaStudio() {
       session = await createNewSession();
       if (!session) return;
     }
-
-    const now = new Date().toISOString();
-    const userMsg: ChatMessage = {
-      id: `local_u_${Date.now()}`,
-      role: 'user',
-      content: trimmed,
-      harness: selectedHarness.value,
-      model: selectedModel.value,
-      status: 'done',
-      steps: [],
-      createdAt: now,
-    };
-    const assistantMsg: ChatMessage = {
-      id: `local_a_${Date.now()}`,
-      role: 'assistant',
-      content: '',
-      harness: selectedHarness.value,
-      model: selectedModel.value,
-      status: 'streaming',
-      steps: [],
-      createdAt: now,
-    };
-
-    session.messages.push(userMsg, assistantMsg);
+    if (agent.conversationId.value !== session.id) await agent.open(session.id);
     session.targetUrl = targetUrlInput.value.trim();
     session.harness = selectedHarness.value;
     session.model = selectedModel.value;
-    isRunning.value = true;
-    streamAbort = new AbortController();
-
-    const handleEvent = (ev: StreamEvent): void => {
-      if (ev.type === 'message_start') {
-        assistantMsg.id = ev.messageId;
-      } else if (ev.type === 'session') {
-        session.harnessSessions[ev.harness] = ev.harnessSessionId;
-      } else if (ev.type === 'step') {
-        assistantMsg.steps.push(ev.step);
-      } else if (ev.type === 'text') {
-        assistantMsg.content = ev.replace ? ev.text : assistantMsg.content + ev.text;
-      } else if (ev.type === 'need_human') {
-        assistantMsg.status = 'needs_human';
-        assistantMsg.needHumanReason = ev.reason;
-        activeTab.value = 'browser';
-      } else if (ev.type === 'report_ready') {
-        session.report = ev.report;
-        session.artifacts = ev.artifacts;
-      } else if (ev.type === 'error') {
-        assistantMsg.status = 'error';
-        errorMessage.value = ev.message;
-      } else if (ev.type === 'done') {
-        assistantMsg.status = ev.status;
-      }
-    };
-
-    try {
-      await api.streamChat(
-        session.id,
-        {
-          prompt: trimmed,
-          harness: selectedHarness.value,
-          model: selectedModel.value,
-          targetUrl: targetUrlInput.value.trim(),
-        },
-        handleEvent,
-        streamAbort.signal,
-      );
-    } catch (err) {
-      if (streamAbort?.signal.aborted) {
-        assistantMsg.status = 'stopped';
-        if (!assistantMsg.content) assistantMsg.content = '任务已手动停止。';
-      } else {
-        assistantMsg.status = 'error';
-        const msg = err instanceof Error ? err.message : '执行失败';
-        errorMessage.value = msg;
-        if (!assistantMsg.content) assistantMsg.content = `执行出错：${msg}`;
-      }
-    } finally {
-      isRunning.value = false;
-      streamAbort = null;
-      if (activeTab.value === 'dev') {
-        void refreshFiles();
-      }
-    }
+    const sent = await agent.send(trimmed, {
+      harness: selectedHarness.value,
+      model: selectedModel.value,
+      targetUrl: targetUrlInput.value.trim(),
+    });
+    if (sent) draft.value = '';
   }
 
   async function stopRun(): Promise<void> {
-    const s = activeSession.value;
-    if (!s || !isRunning.value) return;
-    streamAbort?.abort();
-    try {
-      await api.stopSessionRun(s.id);
-    } catch {
-      // ignore if already finished
-    }
+    await agent.stop();
   }
 
   async function resumeAfterTakeover(): Promise<void> {
-    await sendPrompt('我已在浏览器中完成人工操作，请用 qa-browser snapshot 确认当前页面状态并继续执行剩余测试与报告生成。');
+    await sendPrompt('我已经在右侧浏览器里处理好了，继续吧。');
   }
 
   async function refreshReport(): Promise<void> {
@@ -283,9 +214,59 @@ export function useQaStudio() {
     workspaceFiles.value = await api.fetchWorkspaceFiles(s.id);
   }
 
+  async function refreshReplay(report?: string): Promise<void> {
+    const s = activeSession.value;
+    if (!s || isLoadingReplay.value) return;
+    isLoadingReplay.value = true;
+    try {
+      replay.value = await api.fetchReplay(s.id, report);
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '读取回放用例失败';
+    } finally {
+      isLoadingReplay.value = false;
+    }
+  }
+
+  async function startReplay(input: {
+    cases: string[];
+    repeat: number;
+    mode: 'semantic' | 'interactive';
+    strict: boolean;
+  }): Promise<void> {
+    const s = activeSession.value;
+    if (!s || isRunning.value || isReplaying.value) return;
+    isReplaying.value = true;
+    replayOutput.value = '';
+    errorMessage.value = null;
+    try {
+      const res = await api.runReplay(s.id, input);
+      replay.value = res.overview;
+      replayOutput.value = res.stopped ? `${res.output}\n回放已手动停止。` : res.output;
+      if (!res.report && !res.stopped) {
+        errorMessage.value = `回放没有生成报告（退出码 ${res.exitCode ?? '未知'}）`;
+      }
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '回放失败';
+    } finally {
+      isReplaying.value = false;
+    }
+  }
+
+  async function stopReplay(): Promise<void> {
+    const s = activeSession.value;
+    if (!s || !isReplaying.value) return;
+    try {
+      await api.stopSessionRun(s.id);
+    } catch {
+      // ignore if already finished
+    }
+  }
+
   async function switchRightTab(tab: RightTab): Promise<void> {
     activeTab.value = tab;
-    if (tab === 'report') {
+    if (tab === 'replay') {
+      await refreshReplay();
+    } else if (tab === 'report') {
       await refreshReport();
     } else if (tab === 'dev') {
       await refreshFiles();
@@ -314,6 +295,9 @@ export function useQaStudio() {
     isRunning,
     isRefreshingReport,
     errorMessage,
+    chatError,
+    chatItems: agent.items,
+    loadSteps: agent.loadSteps,
     selectSession,
     createNewSession,
     removeSession,
@@ -324,5 +308,12 @@ export function useQaStudio() {
     refreshReport,
     refreshFiles,
     switchRightTab,
+    replay,
+    replayOutput,
+    isLoadingReplay,
+    isReplaying,
+    refreshReplay,
+    startReplay,
+    stopReplay,
   };
 }

@@ -46,6 +46,7 @@
 | `internal/docker` | 极简 Docker Engine API 客户端（不依赖官方 SDK） |
 | `images/sandbox` | All-in-One 沙箱镜像：Ubuntu 24.04 + Node 24 + Python 3.12 + pnpm/uv + Chromium + Xvfb + noVNC + code-server |
 | `scripts/smoke-test.sh`, `scripts/e2e-platform.sh`, `scripts/e2e-sdk.sh` | 沙箱冒烟测试、平台端到端测试、SDK 与 MCP 端到端测试 |
+| `docs/replay.md` | 前端回放测试：kpc agent bridge 通道、strict 判定、确定性环境、网络 mock、录制与 `sandboxd replay` |
 | `docs/api.md` | API 参考 |
 
 ## 快速开始

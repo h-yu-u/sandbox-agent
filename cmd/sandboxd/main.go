@@ -25,6 +25,9 @@ func env(key, def string) string {
 }
 
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "replay" {
+		os.Exit(runReplay(os.Args[2:]))
+	}
 	var cfg sandboxd.Config
 	flag.StringVar(&cfg.Addr, "addr", env("SANDBOXD_ADDR", ":49983"), "listen address")
 	flag.StringVar(&cfg.Workspace, "workspace", env("SANDBOXD_WORKSPACE", "/workspace"), "default working directory")

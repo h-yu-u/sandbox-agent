@@ -59,6 +59,25 @@ Element targets: `{"selector": "css"}`, `{"ref": "e12"}` from a snapshot, or `{"
 | GET | `/browser/cdp` | `{http_url, ws_url}` for `chromium.connectOverCDP(http_url, {headers})` |
 | * | `/cdp/*` | Proxy to Chromium's DevTools endpoint (URLs in `/json*` rewritten) |
 
+### Frontend test platform (agent bridge, environment, recording)
+
+See [replay.md](replay.md) for the workflow, step format and fixtures.
+
+| Method | Path | Body / notes |
+| --- | --- | --- |
+| GET | `/browser/agent/status` | `{present, components, methods, url, title}`: does the page expose `window.__AGENT_BRIDGE__` |
+| GET | `/browser/agent/snapshot` | `{components}` = `bridge.snapshot()` |
+| POST | `/browser/agent/query` | body passed to `bridge.query()` → `{results}` |
+| POST | `/browser/agent/act` | `{steps, strict=true, mode: semantic|interactive, idle_timeout_ms}` → `{ok, failed_at, error, steps:[{ok, mode, bridge, before, after, idle, network_misses}]}`; steps run one at a time, stop at the first failure |
+| GET / POST | `/browser/env` | `{clock, seed, timezone, locale, viewport, animations, dialogs, network:{mode, dir, url_filter, ignore}, reload}` |
+| GET | `/browser/idle?timeout_ms=10000&quiet_ms=300` | waits for no request in flight, no `[data-agent-busy]`, no running animation |
+| GET | `/browser/network` | network mode, fixtures, misses, counters |
+| POST | `/browser/record/start` | `{"name"}` |
+| POST | `/browser/record/stop` | `{"save"}` → `{case, path}`; named cases go to `/workspace/.sandbox/replay/cases/<name>.json` |
+
+`sandboxd replay [-repeat N] [-mode semantic|interactive] [-strict] [case.json | dir ...]` replays cases
+(start it with `/process/start`); the report goes to `/workspace/.sandbox/replay/reports/`.
+
 ### Ports, previews and human views
 
 | Path | Notes |

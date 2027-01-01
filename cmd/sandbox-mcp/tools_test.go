@@ -62,7 +62,8 @@ func TestDirectMode(t *testing.T) {
 	for _, tool := range tl.Tools {
 		names[tool.Name] = true
 	}
-	for _, n := range []string{"run_command", "browser_snapshot", "edit_file", "get_preview_url"} {
+	for _, n := range []string{"run_command", "browser_snapshot", "edit_file", "get_preview_url",
+		"browser_agent_act", "browser_set_env", "recording_start", "recording_stop", "replay_run"} {
 		if !names[n] {
 			t.Errorf("missing tool %s", n)
 		}

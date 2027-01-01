@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import subprocess
 import sys
 import urllib.error
 import urllib.parse
@@ -82,6 +83,99 @@ def print_json_or_text(raw: bytes, content_type: str) -> None:
     print(text, end="" if text.endswith("\n") else "\n")
 
 
+def load_json_arg(value: str) -> Any:
+    """Parse a JSON argument: inline JSON, @path to a file, or - for stdin."""
+    if value == "-":
+        text = sys.stdin.read()
+    elif value.startswith("@"):
+        text = Path(value[1:]).read_text(encoding="utf-8")
+    else:
+        text = value
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON: {exc}") from exc
+
+
+def build_act_body(args: argparse.Namespace) -> dict[str, Any]:
+    if args.steps:
+        steps = load_json_arg(args.steps)
+        if isinstance(steps, dict):
+            steps = steps.get("steps", [steps])
+    else:
+        if not args.action:
+            raise ValueError("give --steps, or --action (with --ref) for a single step")
+        step: dict[str, Any] = {"action": args.action}
+        if args.ref:
+            step["ref"] = args.ref
+        if args.args:
+            a = load_json_arg(args.args)
+            step["args"] = a if isinstance(a, list) else [a]
+        if args.wait_for:
+            step["waitFor"] = load_json_arg(args.wait_for)
+        if args.expect:
+            step["expect"] = load_json_arg(args.expect)
+        if args.confirm:
+            step["confirm"] = args.confirm
+        steps = [step]
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("steps must be a non-empty JSON array")
+    body: dict[str, Any] = {"steps": steps, "strict": not args.no_strict}
+    if args.mode:
+        body["mode"] = args.mode
+    if args.idle_timeout_ms:
+        body["idle_timeout_ms"] = args.idle_timeout_ms
+    return body
+
+
+def build_env_body(args: argparse.Namespace) -> dict[str, Any]:
+    body: dict[str, Any] = {}
+    if args.clock:
+        body["clock"] = args.clock
+    if args.seed is not None:
+        body["seed"] = args.seed
+    if args.timezone:
+        body["timezone"] = args.timezone
+    if args.locale:
+        body["locale"] = args.locale
+    if args.viewport:
+        try:
+            w, h = args.viewport.lower().split("x")
+            body["viewport"] = {"width": int(w), "height": int(h)}
+        except ValueError as exc:
+            raise ValueError("--viewport must be WIDTHxHEIGHT (e.g. 1280x800)") from exc
+    if args.no_animations:
+        body["animations"] = False
+    if args.dialogs:
+        body["dialogs"] = args.dialogs
+    net: dict[str, Any] = {}
+    if args.network:
+        net["mode"] = args.network
+    if args.fixtures:
+        net["dir"] = args.fixtures
+    if args.ignore:
+        net["ignore"] = args.ignore
+    if args.url_filter:
+        net["url_filter"] = args.url_filter
+    if net:
+        body["network"] = net
+    if args.json:
+        extra = load_json_arg(args.json)
+        if not isinstance(extra, dict):
+            raise ValueError("--json must be a JSON object")
+        body.update(extra)
+    if args.reload:
+        body["reload"] = True
+    return body
+
+
+def report_ok(raw: bytes) -> bool:
+    try:
+        return bool(json.loads(raw.decode("utf-8")).get("ok", True))
+    except (ValueError, AttributeError):
+        return True
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="qa-browser",
@@ -133,6 +227,65 @@ def main() -> int:
 
     sub.add_parser("ports", help="List listening TCP ports inside the sandbox")
     sub.add_parser("cdp", help="Print CDP endpoint info")
+
+    # ---- test platform: kpc __AGENT_BRIDGE__, deterministic env, mocks, record/replay ----
+    p_agent = sub.add_parser("agent", help="Drive the page's kpc agent bridge (window.__AGENT_BRIDGE__)")
+    agent_sub = p_agent.add_subparsers(dest="agent_cmd", required=True)
+    agent_sub.add_parser("status", help="Is the bridge present? (version, component count)")
+    agent_sub.add_parser("snapshot", help="List agent components with their refs, kinds, values and actions")
+    p_aq = agent_sub.add_parser("query", help="Query components, e.g. '{\"kind\":\"select\"}'")
+    p_aq.add_argument("query", help="JSON object, @file or - for stdin")
+    p_act = agent_sub.add_parser("act", help="Run steps one at a time with strict checks; exit 1 on failure")
+    p_act.add_argument("--steps", help="JSON array of steps ({ref,action,args,waitFor,expect,...}), @file or -")
+    p_act.add_argument("--ref", help="single step: component ref")
+    p_act.add_argument("--action", help="single step: action name (e.g. setValue, click, open)")
+    p_act.add_argument("--args", help="single step: JSON args (array, or one value)")
+    p_act.add_argument("--wait-for", help="single step: JSON waitFor condition")
+    p_act.add_argument("--expect", help='single step: JSON expect, e.g. \'{"value":"a"}\'')
+    p_act.add_argument("--confirm", choices=("accept", "dismiss"), help="answer a native dialog the step opens")
+    p_act.add_argument("--mode", choices=("semantic", "interactive"))
+    p_act.add_argument("--no-strict", action="store_true", help="do not fail steps whose action returned false")
+    p_act.add_argument("--idle-timeout-ms", type=int, default=0)
+
+    p_env = sub.add_parser("env", help="Show (no flags) or set the deterministic test environment")
+    p_env.add_argument("--clock", help="RFC 3339 start time for Date, e.g. 2026-01-01T09:00:00+08:00")
+    p_env.add_argument("--seed", type=int, help="seed for Math.random")
+    p_env.add_argument("--timezone", help="IANA zone, e.g. Asia/Shanghai")
+    p_env.add_argument("--locale", help="BCP 47 tag, e.g. zh-CN")
+    p_env.add_argument("--viewport", help="WIDTHxHEIGHT, e.g. 1280x800")
+    p_env.add_argument("--no-animations", action="store_true", help="finish CSS animations/transitions at once")
+    p_env.add_argument("--dialogs", choices=("accept", "dismiss"), help="auto-answer alert/confirm/prompt")
+    p_env.add_argument("--network", choices=("live", "record", "replay", "replay-fallthrough"),
+                       help="API mock mode (XHR/fetch)")
+    p_env.add_argument("--fixtures", help="fixture dir, relative to /workspace (e.g. .sandbox/replay/fixtures/login)")
+    p_env.add_argument("--ignore", action="append", help="volatile field to ignore when matching (repeatable)")
+    p_env.add_argument("--url-filter", help="only intercept URLs containing this text")
+    p_env.add_argument("--json", help="full env JSON object (merged over the flags), @file or -")
+    p_env.add_argument("--reload", action="store_true", help="reload the page so the env applies from the start")
+    p_env.add_argument("--reset", action="store_true", help="replace the whole env instead of merging the flags into it")
+
+    p_idle = sub.add_parser("idle", help="Wait until network, [data-agent-busy] and animations are quiet")
+    p_idle.add_argument("--timeout-ms", type=int, default=10000)
+    p_idle.add_argument("--quiet-ms", type=int, default=300)
+
+    sub.add_parser("network", help="Show mock mode, fixtures, in-flight requests and fixture misses")
+
+    p_rec = sub.add_parser("record", help="Record a replayable case (steps + API responses)")
+    rec_sub = p_rec.add_subparsers(dest="rec_cmd", required=True)
+    p_rs = rec_sub.add_parser("start", help="Start recording; network switches to record mode")
+    p_rs.add_argument("name", nargs="?", help="case name (letters, digits, . _ -); saved on stop")
+    p_rs.add_argument("--no-mock", action="store_true",
+                      help="do not record API responses (by default a named case records them "
+                           "to .sandbox/replay/fixtures/<name> and replays them later)")
+    p_rst = rec_sub.add_parser("stop", help="Stop recording and save the case")
+    p_rst.add_argument("--no-save", action="store_true", help="print the case without saving it")
+
+    p_rp = sub.add_parser("replay", help="Replay saved cases with mocked APIs; exit 1 if any run failed")
+    p_rp.add_argument("paths", nargs="*", help="case files or dirs (default /workspace/.sandbox/replay/cases)")
+    p_rp.add_argument("--repeat", type=int, default=1, help="runs per case, to check stability")
+    p_rp.add_argument("--mode", choices=("semantic", "interactive"), default="semantic")
+    p_rp.add_argument("--no-strict", action="store_true")
+    p_rp.add_argument("--out", help="report file (default /workspace/.sandbox/replay/reports/<time>.json)")
 
     args = parser.parse_args()
     token = read_token(args.token_file)
@@ -192,6 +345,75 @@ def main() -> int:
         elif args.cmd == "cdp":
             raw, ct = api_request(args.api, token, "GET", "/browser/cdp")
             print_json_or_text(raw, ct)
+        elif args.cmd == "agent":
+            if args.agent_cmd == "status":
+                raw, ct = api_request(args.api, token, "GET", "/browser/agent/status")
+            elif args.agent_cmd == "snapshot":
+                raw, ct = api_request(args.api, token, "GET", "/browser/agent/snapshot")
+            elif args.agent_cmd == "query":
+                raw, ct = api_request(args.api, token, "POST", "/browser/agent/query", load_json_arg(args.query))
+            else:
+                raw, ct = api_request(args.api, token, "POST", "/browser/agent/act",
+                                      build_act_body(args), timeout=330.0)
+                print_json_or_text(raw, ct)
+                return 0 if report_ok(raw) else 1
+            print_json_or_text(raw, ct)
+        elif args.cmd == "env":
+            body = build_env_body(args)
+            if body or args.reset:
+                # Flags are merged over the current env unless --reset is given,
+                # so `env --seed 7` keeps an earlier --clock.
+                if not args.reset:
+                    cur_raw, _ = api_request(args.api, token, "GET", "/browser/env")
+                    cur = json.loads(cur_raw.decode("utf-8"))
+                    net = {**(cur.get("network") or {}), **body.pop("network", {})}
+                    body = {**cur, **body, "network": net}
+                raw, ct = api_request(args.api, token, "POST", "/browser/env", body)
+            else:
+                raw, ct = api_request(args.api, token, "GET", "/browser/env")
+            print_json_or_text(raw, ct)
+        elif args.cmd == "idle":
+            q = urllib.parse.urlencode({"timeout_ms": args.timeout_ms, "quiet_ms": args.quiet_ms})
+            raw, ct = api_request(args.api, token, "GET", f"/browser/idle?{q}",
+                                  timeout=args.timeout_ms / 1000.0 + 15.0)
+            print_json_or_text(raw, ct)
+        elif args.cmd == "network":
+            raw, ct = api_request(args.api, token, "GET", "/browser/network")
+            print_json_or_text(raw, ct)
+        elif args.cmd == "record":
+            if args.rec_cmd == "start":
+                body = {"name": args.name} if args.name else {}
+                if args.name and not args.no_mock:
+                    cur_raw, _ = api_request(args.api, token, "GET", "/browser/env")
+                    env = json.loads(cur_raw.decode("utf-8"))
+                    net = env.get("network") or {}
+                    net["mode"] = "record"
+                    net["dir"] = f".sandbox/replay/fixtures/{args.name}"
+                    env["network"] = net
+                    api_request(args.api, token, "POST", "/browser/env", env)
+                raw, ct = api_request(args.api, token, "POST", "/browser/record/start", body)
+            else:
+                body = {"save": False} if args.no_save else {}
+                raw, ct = api_request(args.api, token, "POST", "/browser/record/stop", body)
+                # Leave the live browser on the real network again; the saved
+                # case carries its own replay settings.
+                cur_raw, _ = api_request(args.api, token, "GET", "/browser/env")
+                env = json.loads(cur_raw.decode("utf-8"))
+                if (env.get("network") or {}).get("mode") == "record":
+                    env["network"] = {}
+                    api_request(args.api, token, "POST", "/browser/env", env)
+            print_json_or_text(raw, ct)
+        elif args.cmd == "replay":
+            # Replay runs as its own process that attaches to the same Chromium
+            # over CDP, so it is visible in noVNC like every other command.
+            cmd = [os.environ.get("SANDBOXD_BIN", "sandboxd"), "replay",
+                   "-repeat", str(max(1, args.repeat)), "-mode", args.mode]
+            if args.no_strict:
+                cmd.append("-strict=false")
+            if args.out:
+                cmd += ["-out", args.out]
+            cmd += args.paths
+            return subprocess.call(cmd)
     except Exception as exc:
         print(f"qa-browser error: {exc}", file=sys.stderr)
         return 1

@@ -39,6 +39,9 @@ export interface TimelineStep {
   kind: 'thinking' | 'tool_call' | 'tool_result' | 'need_human' | 'info' | 'error';
   title: string;
   detail?: string;
+  /** Chip icon and target for the status card (browser, terminal, file…). */
+  icon?: string;
+  target?: string;
   timestamp: string;
 }
 
@@ -71,6 +74,61 @@ export interface QaSession {
   runningProcessId: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ReplayCaseInfo {
+  name: string;
+  file: string;
+  url: string;
+  stepCount: number;
+  steps: string[];
+  networkMode: string;
+  clock: string;
+  created: string;
+}
+
+export interface ReplayStepView {
+  index: number;
+  ref: string;
+  action: string;
+  mode: string;
+  ok: boolean;
+  error: string;
+  durationMs: number;
+  misses: string[];
+}
+
+export interface ReplayRunView {
+  case: string;
+  run: number;
+  ok: boolean;
+  error: string;
+  durationMs: number;
+  started: string;
+  screenshot?: string;
+  steps: ReplayStepView[];
+  networkMode: string;
+  served: number;
+  misses: string[];
+}
+
+export interface ReplayReportView {
+  file: string;
+  ok: boolean;
+  mode: string;
+  strict: boolean;
+  repeat: number;
+  passed: number;
+  failed: number;
+  started: string;
+  cases: { name: string; runs: number; passed: number; stable: boolean }[];
+  runs: ReplayRunView[];
+}
+
+export interface ReplayOverview {
+  cases: ReplayCaseInfo[];
+  reports: string[];
+  report: ReplayReportView | null;
 }
 
 export type StreamEvent =

@@ -15,15 +15,15 @@ const studio = useQaStudio();
       <ChatPane
         :sessions="studio.sessions.value"
         :active-session="studio.activeSession.value"
+        :items="studio.chatItems.value"
         :target-url="studio.targetUrlInput.value"
         :harness="studio.selectedHarness.value"
         :model="studio.selectedModel.value"
         :models="studio.availableModels.value"
         :draft="studio.draft.value"
         :is-creating="studio.isCreatingSession.value"
-        :is-running="studio.isRunning.value"
-        :need-human-reason="studio.activeNeedHuman.value"
-        :error-message="studio.errorMessage.value"
+        :is-running="studio.isRunning.value || studio.isReplaying.value"
+        :error-message="studio.chatError.value"
         @update:target-url="(v) => (studio.targetUrlInput.value = v)"
         @update:harness="(v) => (studio.selectedHarness.value = v)"
         @update:model="(v) => (studio.selectedModel.value = v)"
@@ -36,6 +36,7 @@ const studio = useQaStudio();
         @stop="studio.stopRun"
         @resume-after-takeover="studio.resumeAfterTakeover"
         @open-report="studio.switchRightTab('report')"
+        @load-steps="studio.loadSteps"
       />
       <WorkspacePane
         :session="studio.activeSession.value"
@@ -44,10 +45,17 @@ const studio = useQaStudio();
         :is-refreshing-report="studio.isRefreshingReport.value"
         :need-human-reason="studio.activeNeedHuman.value"
         :workspace-files="studio.workspaceFiles.value"
+        :replay="studio.replay.value"
+        :replay-output="studio.replayOutput.value"
+        :is-loading-replay="studio.isLoadingReplay.value"
+        :is-replaying="studio.isReplaying.value"
         @switch-tab="studio.switchRightTab"
         @refresh-report="studio.refreshReport"
         @refresh-files="studio.refreshFiles"
         @create-session="studio.createNewSession"
+        @refresh-replay="studio.refreshReplay"
+        @run-replay="studio.startReplay"
+        @stop-replay="studio.stopReplay"
       />
     </div>
   </div>

@@ -22,9 +22,17 @@ type Browser struct {
 	mu     sync.Mutex
 	conn   *cdpConn
 	target cdpTarget
+
+	// Test-platform state (see env.go, netrec.go, recorder.go). It outlives
+	// a page connection and is re-applied whenever page() attaches anew.
+	env         Env
+	envScriptID string
+	net         *netState
+	rec         *recording
+	workspace   string
 }
 
-func NewBrowser(addr string) *Browser { return &Browser{addr: addr} }
+func NewBrowser(addr string) *Browser { return &Browser{addr: addr, net: newNetState()} }
 
 func (b *Browser) httpURL(path string) string { return "http://" + b.addr + path }
 
@@ -96,13 +104,18 @@ func (b *Browser) page(ctx context.Context) (*cdpConn, error) {
 	if err != nil {
 		return nil, fmt.Errorf("attach to tab: %w", err)
 	}
-	for _, m := range []string{"Page.enable", "Runtime.enable", "DOM.enable"} {
+	for _, m := range []string{"Page.enable", "Runtime.enable", "DOM.enable", "Network.enable"} {
 		if err := conn.Call(ctx, m, nil, nil); err != nil {
 			_ = conn.Close()
 			return nil, err
 		}
 	}
 	_ = conn.Call(ctx, "Page.bringToFront", nil, nil)
+	b.envScriptID = "" // scripts registered on an earlier connection are gone with it
+	if err := b.attach(ctx, conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
 	b.conn, b.target = conn, *tgt
 	return conn, nil
 }
@@ -174,41 +187,57 @@ func (b *Browser) Goto(ctx context.Context, url string, timeout time.Duration) (
 	var pi PageInfo
 	loaded := false
 	err := b.with(ctx, func(c *cdpConn) error {
-		done := make(chan struct{}, 1)
-		unsub := c.subscribe(func(method string, _ json.RawMessage) {
-			if method == "Page.loadEventFired" {
-				select {
-				case done <- struct{}{}:
-				default:
-				}
-			}
-		})
-		defer unsub()
-		var nav struct {
-			ErrorText string `json:"errorText"`
-			LoaderID  string `json:"loaderId"`
+		if b.rec != nil {
+			arg, _ := json.Marshal(url)
+			b.rec.add(AgentStep{Action: "dom.goto", Args: []json.RawMessage{arg}})
 		}
-		if err := c.Call(ctx, "Page.navigate", map[string]any{"url": url}, &nav); err != nil {
+		var err error
+		if loaded, err = b.gotoOnLoaded(ctx, c, url, timeout); err != nil {
 			return err
-		}
-		if nav.ErrorText != "" {
-			return fmt.Errorf("navigation failed: %s", nav.ErrorText)
-		}
-		if nav.LoaderID != "" { // same-document navigations fire no load event
-			select {
-			case <-done:
-				loaded = true
-			case <-time.After(timeout):
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		} else {
-			loaded = true
 		}
 		pi = b.info(ctx, c)
 		return nil
 	})
 	return pi, loaded, err
+}
+
+func (b *Browser) gotoOn(ctx context.Context, c *cdpConn, url string, timeout time.Duration) error {
+	_, err := b.gotoOnLoaded(ctx, c, url, timeout)
+	return err
+}
+
+func (b *Browser) gotoOnLoaded(ctx context.Context, c *cdpConn, url string, timeout time.Duration) (bool, error) {
+	done := make(chan struct{}, 1)
+	unsub := c.subscribe(func(method string, _ json.RawMessage) {
+		if method == "Page.loadEventFired" {
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+		}
+	})
+	defer unsub()
+	var nav struct {
+		ErrorText string `json:"errorText"`
+		LoaderID  string `json:"loaderId"`
+	}
+	if err := c.Call(ctx, "Page.navigate", map[string]any{"url": url}, &nav); err != nil {
+		return false, err
+	}
+	if nav.ErrorText != "" {
+		return false, fmt.Errorf("navigation failed: %s", nav.ErrorText)
+	}
+	if nav.LoaderID == "" { // same-document navigations fire no load event
+		return true, nil
+	}
+	select {
+	case <-done:
+		return true, nil
+	case <-time.After(timeout):
+		return false, nil
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
 }
 
 // Target selects an element: by CSS selector, by snapshot ref ("e123"),
@@ -292,33 +321,58 @@ func (b *Browser) Click(ctx context.Context, t Target, button string, clicks int
 		clicks = 1
 	}
 	err := b.with(ctx, func(c *cdpConn) error {
-		x, y, err := b.point(ctx, c, t)
-		if err != nil {
+		if b.rec != nil {
+			b.recordDOM(ctx, c, "dom.click", t, nil)
+		}
+		if err := b.clickOn(ctx, c, t, button, clicks); err != nil {
 			return err
 		}
-		if err := mouse(ctx, c, "mouseMoved", x, y, nil); err != nil {
-			return err
-		}
-		for i := 1; i <= clicks; i++ {
-			opts := map[string]any{"button": button, "clickCount": i}
-			if err := mouse(ctx, c, "mousePressed", x, y, opts); err != nil {
-				return err
-			}
-			if err := mouse(ctx, c, "mouseReleased", x, y, opts); err != nil {
-				return err
-			}
-		}
-		time.Sleep(150 * time.Millisecond) // let handlers / navigations start
 		pi = b.info(ctx, c)
 		return nil
 	})
 	return pi, err
 }
 
+func (b *Browser) clickOn(ctx context.Context, c *cdpConn, t Target, button string, clicks int) error {
+	if button == "" {
+		button = "left"
+	}
+	if clicks <= 0 {
+		clicks = 1
+	}
+	x, y, err := b.point(ctx, c, t)
+	if err != nil {
+		return err
+	}
+	if err := mouse(ctx, c, "mouseMoved", x, y, nil); err != nil {
+		return err
+	}
+	for i := 1; i <= clicks; i++ {
+		opts := map[string]any{"button": button, "clickCount": i}
+		if err := mouse(ctx, c, "mousePressed", x, y, opts); err != nil {
+			return err
+		}
+		if err := mouse(ctx, c, "mouseReleased", x, y, opts); err != nil {
+			return err
+		}
+	}
+	time.Sleep(150 * time.Millisecond) // let handlers / navigations start
+	return nil
+}
+
 // Type focuses the target (if given), optionally clears it, inserts text,
 // and optionally presses Enter.
 func (b *Browser) Type(ctx context.Context, t Target, text string, clear, submit bool) error {
 	return b.with(ctx, func(c *cdpConn) error {
+		if b.rec != nil {
+			b.recordDOM(ctx, c, "dom.type", t, &domTypeArgs{Text: text, Clear: clear, Submit: submit})
+		}
+		return b.typeOn(ctx, c, t, text, clear, submit)
+	})
+}
+
+func (b *Browser) typeOn(ctx context.Context, c *cdpConn, t Target, text string, clear, submit bool) error {
+	{
 		hasTarget := t.Selector != "" || t.Ref != "" || (t.X != nil && t.Y != nil)
 		if hasTarget {
 			x, y, err := b.point(ctx, c, t)
@@ -356,7 +410,7 @@ func (b *Browser) Type(ctx context.Context, t Target, text string, clear, submit
 			return pressKey(ctx, c, "Enter", nil)
 		}
 		return nil
-	})
+	}
 }
 
 type keyDef struct {

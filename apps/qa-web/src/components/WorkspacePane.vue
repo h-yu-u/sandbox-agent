@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import type { QaSession, WorkspaceFileEntry } from '../types/qa';
+import type { QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
 import type { RightTab } from '../composables/useQaStudio';
+import ReplayPane from './ReplayPane.vue';
 import ReportPane from './ReportPane.vue';
 
 defineProps<{
@@ -10,6 +11,10 @@ defineProps<{
   isRefreshingReport: boolean;
   needHumanReason: string | null;
   workspaceFiles: WorkspaceFileEntry[];
+  replay: ReplayOverview | null;
+  replayOutput: string;
+  isLoadingReplay: boolean;
+  isReplaying: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -17,6 +22,9 @@ const emit = defineEmits<{
   refreshReport: [];
   refreshFiles: [];
   createSession: [];
+  refreshReplay: [report?: string];
+  runReplay: [input: { cases: string[]; repeat: number; mode: 'semantic' | 'interactive'; strict: boolean }];
+  stopReplay: [];
 }>();
 </script>
 
@@ -51,6 +59,19 @@ const emit = defineEmits<{
           type="button"
           role="tab"
           class="tab-btn"
+          :class="{ active: activeTab === 'replay' }"
+          :aria-selected="activeTab === 'replay'"
+          @click="emit('switchTab', 'replay')"
+        >
+          回放用例
+          <span v-if="replay?.report" class="tab-badge" :class="replay.report.ok ? 'passed' : 'failed'">
+            {{ replay.cases.length }}
+          </span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="tab-btn"
           :class="{ active: activeTab === 'dev' }"
           :aria-selected="activeTab === 'dev'"
           @click="emit('switchTab', 'dev')"
@@ -61,6 +82,7 @@ const emit = defineEmits<{
 
       <div v-if="session" class="browser-status">
         <span v-if="needHumanReason" class="live-pill warn">等待接管 · 直接点击画面操作</span>
+        <span v-else-if="isReplaying" class="live-pill running">正在回放用例</span>
         <span v-else-if="isRunning" class="live-pill running">Agent 正在操作浏览器</span>
         <span v-else class="live-pill ready">浏览器就绪 · 可直接点击接管</span>
         <a :href="session.vncUrl" target="_blank" rel="noopener noreferrer" class="ext-link">
@@ -96,6 +118,19 @@ const emit = defineEmits<{
         :artifacts="session.artifacts"
         :is-refreshing="isRefreshingReport"
         @refresh="emit('refreshReport')"
+      />
+
+      <ReplayPane
+        v-if="activeTab === 'replay'"
+        :session-id="session.id"
+        :overview="replay"
+        :output="replayOutput"
+        :is-loading="isLoadingReplay"
+        :is-replaying="isReplaying"
+        :is-busy="isRunning || isReplaying"
+        @refresh="(r) => emit('refreshReplay', r)"
+        @run="(i) => emit('runReplay', i)"
+        @stop="emit('stopReplay')"
       />
 
       <div v-if="activeTab === 'dev'" class="dev-pane">

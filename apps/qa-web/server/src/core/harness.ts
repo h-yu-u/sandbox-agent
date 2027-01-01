@@ -22,6 +22,14 @@ export interface ParsedHarnessChunk {
   finalText?: string;
   needHumanReason?: string;
   errorMessage?: string;
+  /** Lines the sub-agent said with `agent-say`, in order. */
+  says?: AgentSay[];
+}
+
+/** One `agent-say` call: a sentence for the user, or a request for a human. */
+export interface AgentSay {
+  text: string;
+  needHuman: boolean;
 }
 
 export function shellQuote(value: string): string {
@@ -79,33 +87,261 @@ export function extractNeedHuman(text: string): string | null {
   return match?.[1]?.trim() || null;
 }
 
-function summarizeToolCall(name: string, input: unknown): { title: string; detail?: string } {
-  if (input && typeof input === 'object') {
-    const rec = input as Record<string, unknown>;
-    if (typeof rec.command === 'string') {
-      return { title: summarizeCommandTitle(rec.command), detail: truncate(rec.command, 400) };
-    }
-    if (typeof rec.file_path === 'string') {
-      return { title: `${name} ${rec.file_path}` };
-    }
-    if (typeof rec.path === 'string') {
-      return { title: `${name} ${rec.path}` };
+/**
+ * Splits a shell command into words, honouring single quotes, double quotes
+ * and backslashes. Control operators (`&&`, `||`, `;`, `|`, newlines) become
+ * their own words so callers can cut the command into simple commands. It is
+ * a reader for display, not a shell: anything it cannot follow stays a word.
+ */
+export function shellWords(command: string): string[] {
+  const words: string[] = [];
+  let cur = '';
+  let has = false;
+  let i = 0;
+  const push = (): void => {
+    if (has) words.push(cur);
+    cur = '';
+    has = false;
+  };
+  while (i < command.length) {
+    const ch = command[i];
+    if (ch === "'") {
+      const end = command.indexOf("'", i + 1);
+      const stop = end < 0 ? command.length : end;
+      cur += command.slice(i + 1, stop);
+      has = true;
+      i = stop + 1;
+    } else if (ch === '"') {
+      i += 1;
+      while (i < command.length && command[i] !== '"') {
+        if (command[i] === '\\' && i + 1 < command.length && '"\\$`'.includes(command[i + 1])) {
+          cur += command[i + 1];
+          i += 2;
+        } else {
+          cur += command[i];
+          i += 1;
+        }
+      }
+      has = true;
+      i += 1;
+    } else if (ch === '\\' && i + 1 < command.length) {
+      cur += command[i + 1];
+      has = true;
+      i += 2;
+    } else if (ch === ' ' || ch === '\t') {
+      push();
+      i += 1;
+    } else if (ch === '\n' || ch === ';') {
+      push();
+      words.push(ch === ';' ? ';' : '\n');
+      i += 1;
+    } else if ((ch === '&' || ch === '|') && command[i + 1] === ch) {
+      push();
+      words.push(ch + ch);
+      i += 2;
+    } else if (ch === '|') {
+      push();
+      words.push('|');
+      i += 1;
+    } else {
+      cur += ch;
+      has = true;
+      i += 1;
     }
   }
-  return { title: `调用工具：${name}` };
+  push();
+  return words;
 }
 
-function summarizeCommandTitle(command: string): string {
-  const cmd = command.trim();
-  if (cmd.startsWith('qa-browser goto')) return '打开测试页面';
-  if (cmd.startsWith('qa-browser snapshot')) return '读取页面元素结构';
-  if (cmd.startsWith('qa-browser click')) return '点击页面元素';
-  if (cmd.startsWith('qa-browser type')) return '输入表单内容';
-  if (cmd.startsWith('qa-browser screenshot')) return '保存页面截图';
-  if (cmd.startsWith('qa-browser eval')) return '执行页面脚本检查';
-  if (cmd.startsWith('qa-browser scroll')) return '滚动页面';
-  if (cmd.startsWith('qa-browser press')) return '模拟按键操作';
-  return `执行命令：${truncate(cmd, 60)}`;
+const CONTROL_WORDS = new Set(['&&', '||', ';', '|', '\n']);
+
+/** Cuts a command into simple commands, unwrapping `bash -lc '<script>'` (as Codex runs them). */
+export function simpleCommands(command: string, depth = 0): string[][] {
+  const out: string[][] = [];
+  let cur: string[] = [];
+  for (const w of shellWords(command)) {
+    if (CONTROL_WORDS.has(w)) {
+      if (cur.length) out.push(cur);
+      cur = [];
+    } else {
+      cur.push(w);
+    }
+  }
+  if (cur.length) out.push(cur);
+  if (depth < 2) {
+    const unwrapped: string[][] = [];
+    for (const words of out) {
+      const shell = words[0]?.split('/').pop() ?? '';
+      if (['bash', 'sh', 'zsh'].includes(shell) && words.length === 3 && /^-\w*c$/.test(words[1])) {
+        unwrapped.push(...simpleCommands(words[2], depth + 1));
+      } else {
+        unwrapped.push(words);
+      }
+    }
+    return unwrapped;
+  }
+  return out;
+}
+
+function isAgentSay(words: string[]): boolean {
+  return (words[0]?.split('/').pop() ?? '') === 'agent-say';
+}
+
+function parseAgentSayWords(words: string[]): AgentSay | null {
+  let needHuman = false;
+  const rest: string[] = [];
+  for (const w of words.slice(1)) {
+    if (w === '--need-human') needHuman = true;
+    else rest.push(w);
+  }
+  const text = rest.join(' ').trim();
+  return text ? { text: truncate(text, 200), needHuman } : null;
+}
+
+/**
+ * Reads a shell command for `agent-say` calls. `says` are the sentences in
+ * order; `rest` is the command without them (empty when it was only
+ * agent-say), so the caller can still show the real work as a step.
+ */
+export function extractAgentSays(command: string): { says: AgentSay[]; rest: string } {
+  const says: AgentSay[] = [];
+  const rest: string[] = [];
+  for (const words of simpleCommands(command)) {
+    if (isAgentSay(words)) {
+      const say = parseAgentSayWords(words);
+      if (say) says.push(say);
+    } else {
+      rest.push(words.join(' '));
+    }
+  }
+  return { says, rest: says.length ? rest.join(' && ') : command };
+}
+
+export type StepIcon = 'browser' | 'terminal' | 'file' | 'search' | 'tool';
+
+export interface CommandView {
+  title: string;
+  icon: StepIcon;
+  /** What the step acts on, for the status card's tool chip (a host, a ref, a file). */
+  target?: string;
+}
+
+function flagValue(words: string[], flag: string): string | undefined {
+  const i = words.indexOf(flag);
+  return i >= 0 && i + 1 < words.length ? words[i + 1] : undefined;
+}
+
+function shortUrl(raw: string): string {
+  try {
+    const u = new URL(raw);
+    const p = u.pathname === '/' ? '' : u.pathname;
+    return truncate(`${u.host}${p}`, 48);
+  } catch {
+    return truncate(raw, 48);
+  }
+}
+
+function describeQaBrowser(words: string[]): CommandView {
+  const [sub, sub2] = [words[1] ?? '', words[2] ?? ''];
+  const ref = flagValue(words, '--ref');
+  const view = (title: string, target?: string): CommandView => ({ title, icon: 'browser', target });
+  switch (sub) {
+    case 'goto':
+      return view('打开测试页面', words[2] ? shortUrl(words[2]) : undefined);
+    case 'snapshot':
+      return view('读取页面元素结构');
+    case 'click':
+      return view('点击页面元素', ref);
+    case 'type':
+      return view('输入表单内容', ref);
+    case 'screenshot':
+      return view('保存页面截图', words[2]?.split('/').pop());
+    case 'eval':
+      return view('执行页面脚本检查');
+    case 'scroll':
+      return view('滚动页面');
+    case 'press':
+      return view('模拟按键操作', words[2]);
+    case 'idle':
+      return view('等待页面稳定');
+    case 'env':
+      return view('设置测试环境');
+    case 'network':
+      return view('查看接口 Mock 状态');
+    case 'replay':
+      return view('回放录制的用例');
+    case 'record':
+      if (sub2 === 'start') return view('开始录制用例', words[3]);
+      if (sub2 === 'stop') return view('保存录制的用例');
+      return view('查看录制状态');
+    case 'agent':
+      if (sub2 === 'status') return view('检查组件桥接');
+      if (sub2 === 'snapshot') return view('读取组件列表');
+      if (sub2 === 'query') return view('查找页面组件');
+      if (sub2 === 'act') return view('操作页面组件', ref);
+      return view('调用组件桥接');
+    default:
+      return view('操作浏览器');
+  }
+}
+
+/** A step title and chip for a shell command, as the user should read it. */
+export function describeCommand(command: string): CommandView {
+  const cmds = simpleCommands(command.trim()).filter((w) => !isAgentSay(w) && w[0] !== 'cd');
+  const words = cmds.find((w) => w[0] === 'qa-browser' || (w[0] === 'sandboxd' && w[1] === 'replay')) ?? cmds[0];
+  if (!words || words.length === 0) return { title: `执行命令：${truncate(command.trim(), 60)}`, icon: 'terminal' };
+  if (words[0] === 'qa-browser') return describeQaBrowser(words);
+  if (words[0] === 'sandboxd' && words[1] === 'replay') return { title: '回放录制的用例', icon: 'browser' };
+  return { title: `执行命令：${truncate(words.join(' '), 60)}`, icon: 'terminal' };
+}
+
+function basename(p: string): string {
+  return p.split('/').filter(Boolean).pop() ?? p;
+}
+
+/** Title and chip for one harness tool call (Claude Code's Bash/Read/Edit…, OpenCode's bash/read…). */
+export function describeToolCall(name: string, input: unknown): CommandView & { detail?: string } {
+  const rec = input && typeof input === 'object' ? (input as Record<string, unknown>) : {};
+  const lower = name.toLowerCase();
+  if (typeof rec.command === 'string') {
+    return { ...describeCommand(rec.command), detail: truncate(rec.command, 400) };
+  }
+  const file =
+    typeof rec.file_path === 'string' ? rec.file_path : typeof rec.filePath === 'string' ? rec.filePath : undefined;
+  if (file || typeof rec.path === 'string') {
+    const p = file ?? String(rec.path);
+    const verb = /write/.test(lower) ? '写入' : /edit/.test(lower) ? '修改' : /read/.test(lower) ? '读取' : name;
+    if (/grep|glob|search/.test(lower)) {
+      return { title: `搜索 ${basename(p)}`, icon: 'search', target: basename(p) };
+    }
+    return { title: `${verb} ${basename(p)}`, icon: 'file', target: basename(p) };
+  }
+  if (/grep|glob|search/.test(lower) && typeof rec.pattern === 'string') {
+    return { title: `搜索 ${truncate(rec.pattern, 40)}`, icon: 'search', target: truncate(rec.pattern, 40) };
+  }
+  if (/todo/.test(lower)) return { title: '更新待办清单', icon: 'tool' };
+  return { title: `调用工具：${name}`, icon: 'tool' };
+}
+
+/**
+ * Adds one harness tool call to `out`: `agent-say` calls become says (and a
+ * need-human request), the rest of the command becomes a step.
+ */
+function addToolCall(out: ParsedHarnessChunk, name: string, input: unknown): void {
+  const rec = asRecord(input);
+  if (rec && typeof rec.command === 'string') {
+    const { says, rest } = extractAgentSays(rec.command);
+    if (says.length) {
+      out.says = [...(out.says ?? []), ...says];
+      for (const say of says) if (say.needHuman) out.needHumanReason = say.text;
+      if (!rest.trim()) return;
+      const view = describeCommand(rest);
+      out.steps.push({ kind: 'tool_call', title: view.title, detail: truncate(rec.command, 400), icon: view.icon, target: view.target });
+      return;
+    }
+  }
+  const view = describeToolCall(name, input);
+  out.steps.push({ kind: 'tool_call', title: view.title, detail: view.detail, icon: view.icon, target: view.target });
 }
 
 function truncate(s: string, maxLen: number): string {
@@ -162,8 +398,7 @@ function parseClaudeEvent(obj: Record<string, unknown>): ParsedHarnessChunk {
       if (b.type === 'thinking' && typeof b.thinking === 'string' && b.thinking.trim()) {
         out.steps.push({ kind: 'thinking', title: '分析页面与制定步骤', detail: truncate(b.thinking.trim(), 320) });
       } else if (b.type === 'tool_use' && typeof b.name === 'string') {
-        const summary = summarizeToolCall(b.name, b.input);
-        out.steps.push({ kind: 'tool_call', title: summary.title, detail: summary.detail });
+        addToolCall(out, b.name, b.input);
       } else if (b.type === 'text' && typeof b.text === 'string' && b.text.trim()) {
         out.textDelta = (out.textDelta ?? '') + b.text;
         const reason = extractNeedHuman(b.text);
@@ -221,11 +456,7 @@ function parseCodexEvent(obj: Record<string, unknown>): ParsedHarnessChunk {
     const itemType = item?.type;
     if (itemType === 'command_execution' && typeof item?.command === 'string') {
       if (eventType === 'item.started') {
-        out.steps.push({
-          kind: 'tool_call',
-          title: summarizeCommandTitle(item.command),
-          detail: truncate(item.command, 400),
-        });
+        addToolCall(out, 'shell', { command: item.command });
       } else if (typeof item.exit_code === 'number' && item.exit_code !== 0) {
         out.steps.push({
           kind: 'error',
@@ -261,8 +492,7 @@ function parseOpenCodeEvent(obj: Record<string, unknown>): ParsedHarnessChunk {
   } else if (eventType === 'tool_use' && part) {
     const toolName = typeof part.tool === 'string' ? part.tool : 'tool';
     const state = asRecord(part.state);
-    const summary = summarizeToolCall(toolName, state?.input);
-    out.steps.push({ kind: 'tool_call', title: summary.title, detail: summary.detail });
+    addToolCall(out, toolName, state?.input);
   } else if (eventType === 'error') {
     const err = asRecord(obj.error);
     out.errorMessage = typeof err?.message === 'string' ? err.message : 'OpenCode 执行失败';
