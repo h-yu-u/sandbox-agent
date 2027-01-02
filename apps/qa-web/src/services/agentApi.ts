@@ -1,4 +1,14 @@
-import type { AgentEvent, AgentStep, Approval, ConversationDetail, Inbox, Memory, Schedule } from '../types/agent';
+import type { AgentEvent, AgentStep, Approval, Changes, ConversationDetail, GitConnection, Inbox, Memory, Repo, Schedule } from '../types/agent';
+
+/** What the server answered instead. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly body: Record<string, unknown>,
+  ) {
+    super(message);
+  }
+}
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
@@ -13,8 +23,8 @@ async function json<T>(url: string, init?: RequestInit): Promise<T> {
     parsed = { error: text };
   }
   if (!resp.ok) {
-    const err = parsed && typeof parsed === 'object' && 'error' in parsed ? String((parsed as { error: unknown }).error) : '';
-    throw new Error(err || `HTTP ${resp.status}`);
+    const body = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
+    throw new ApiError('error' in body ? String(body.error) : `HTTP ${resp.status}`, body);
   }
   return parsed as T;
 }
@@ -57,6 +67,35 @@ export type InputAnswer = { decision: 'fill'; values: Record<string, string> } |
 
 export async function answerInput(id: string, answer: InputAnswer): Promise<void> {
   await json(`/api/approvals/${enc(id)}`, { method: 'POST', body: JSON.stringify(answer) });
+}
+
+export interface OpenRepoInput {
+  url: string;
+  branch?: string;
+  /** Saved for the host once it has worked. */
+  token?: string;
+  username?: string;
+}
+
+/** Fetches a repository into the conversation's sandbox, or updates the one that is there. */
+export function openRepo(conversationId: string, input: OpenRepoInput): Promise<{ repo: Repo; note: string }> {
+  return json(`/api/conversations/${enc(conversationId)}/repo`, { method: 'POST', body: JSON.stringify(input) });
+}
+
+export async function removeRepo(conversationId: string): Promise<void> {
+  await json(`/api/conversations/${enc(conversationId)}/repo`, { method: 'DELETE' });
+}
+
+export async function fetchChanges(conversationId: string): Promise<Changes | null> {
+  return (await json<{ changes: Changes | null }>(`/api/conversations/${enc(conversationId)}/changes`)).changes;
+}
+
+export async function fetchGitConnections(): Promise<GitConnection[]> {
+  return (await json<{ connections: GitConnection[] }>('/api/git/connections')).connections;
+}
+
+export async function deleteGitConnection(id: string): Promise<void> {
+  await json(`/api/git/connections/${enc(id)}`, { method: 'DELETE' });
 }
 
 export async function stopJob(id: string): Promise<void> {

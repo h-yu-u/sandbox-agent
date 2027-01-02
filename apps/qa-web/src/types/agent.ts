@@ -51,8 +51,11 @@ export interface TurnStatus {
   waiting?:
     | { kind: 'takeover'; reason: string }
     | { kind: 'approval'; reason: string; approvalId: string; risk: string }
-    | { kind: 'input'; reason: string; approvalId: string; fields: InputField[] };
+    | { kind: 'input'; reason: string; approvalId: string; fields: InputField[]; purpose: InputPurpose };
 }
+
+/** Where a form's values go: into the page under test, or to the server as a token. */
+export type InputPurpose = 'page' | 'credential';
 
 /** One thing the user is asked to fill in. */
 export interface InputField {
@@ -97,7 +100,7 @@ export interface Job {
   id: string;
   conversationId: string;
   turnId: string;
-  kind: 'qa' | 'code' | 'replay';
+  kind: 'qa' | 'code' | 'task' | 'replay';
   title: string;
   state: 'queued' | 'running' | 'done' | 'failed' | 'stopped' | 'lost';
   background: boolean;
@@ -115,10 +118,59 @@ export interface Approval {
   /** 'input' is a form to fill in: approved means filled in, denied skipped, manual done in the browser. */
   kind: 'approval' | 'input';
   fields: InputField[];
+  purpose: InputPurpose;
   state: 'pending' | 'approved' | 'denied' | 'manual' | 'expired' | 'cancelled';
   note: string;
   createdAt: string;
   decidedAt: string | null;
+}
+
+/** The conversation's code repository, in its sandbox. */
+export interface Repo {
+  url: string;
+  host: string;
+  /** owner/repo */
+  path: string;
+  dir: string;
+  baseBranch: string;
+  state: 'cloning' | 'ready' | 'error';
+  error: string;
+  /** How far the download is, in percent. */
+  progress: number;
+  /** The branch the change was pushed to, once it was. */
+  pushed: string;
+  request: { url: string; number: number; kind: 'PR' | 'MR' } | null;
+  updatedAt: string;
+}
+
+export interface ChangedFile {
+  path: string;
+  from?: string;
+  status: 'added' | 'modified' | 'deleted' | 'renamed';
+  additions: number;
+  deletions: number;
+  binary: boolean;
+  /** Missing for binary files, and when the whole diff is too long. */
+  patch?: string;
+}
+
+/** What differs from the commit the repository was fetched at. */
+export interface Changes {
+  branch: string;
+  files: ChangedFile[];
+  additions: number;
+  deletions: number;
+  commits: number;
+  dirty: boolean;
+  truncated: boolean;
+}
+
+/** A Git host with a saved token. The token itself never comes back. */
+export interface GitConnection {
+  id: string;
+  host: string;
+  provider: string;
+  account: string;
 }
 
 export interface Memory {
@@ -172,6 +224,7 @@ export interface ConversationDetail {
   jobs: Job[];
   /** Approvals still waiting for the user. */
   approvals: Approval[];
+  repo: Repo | null;
   lastEventId: string;
 }
 
@@ -192,6 +245,7 @@ export type AgentEvent = EventBase &
     | { type: 'message'; message: AgentMessage; clientId?: string }
     | { type: 'job'; job: Job }
     | { type: 'approval'; approval: Approval }
+    | { type: 'repo'; repo: Repo | null }
     | { type: 'inbox' }
     | ({ type: 'status' } & TurnStatus)
     | { type: 'step'; step: AgentStep }

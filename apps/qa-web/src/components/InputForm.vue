@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue';
 import { answerInput, type InputAnswer } from '../services/agentApi';
-import type { InputField } from '../types/agent';
+import type { InputField, InputPurpose } from '../types/agent';
 
 // What the agent needs from the user, filled in right here: a text message
-// code, an account, a choice. The values go to the server once and are typed
-// into the page from there; nothing in the chat keeps them. The form sends
+// code, an account, a choice, a Git token. The values go to the server once
+// and are used from there; nothing in the chat keeps them. The form sends
 // itself, so a rejected answer shows next to the fields and loses nothing.
-const props = defineProps<{ id: string; fields: InputField[] }>();
+const props = defineProps<{ id: string; fields: InputField[]; purpose?: InputPurpose }>();
+
+const forPage = computed(() => props.purpose !== 'credential');
 
 const values = reactive<Record<string, string>>(Object.fromEntries(props.fields.map((f) => [f.name, ''])));
 const root = ref<HTMLFormElement | null>(null);
@@ -59,7 +61,7 @@ onMounted(() => {
         :autocomplete="f.type === 'code' ? 'one-time-code' : f.type === 'password' ? 'new-password' : 'off'"
         :placeholder="f.hint"
         :disabled="!!sending"
-        maxlength="500"
+        maxlength="2000"
         autocapitalize="off"
         spellcheck="false"
       />
@@ -69,10 +71,10 @@ onMounted(() => {
       <button type="submit" class="btn-primary small" :disabled="!complete || !!sending">
         {{ sending === 'fill' ? '正在提交…' : '填好了，继续' }}
       </button>
-      <button type="button" class="input-link" :disabled="!!sending" @click="answer({ decision: 'manual' })">我去浏览器里弄</button>
+      <button v-if="forPage" type="button" class="input-link" :disabled="!!sending" @click="answer({ decision: 'manual' })">我去浏览器里弄</button>
       <button type="button" class="input-link" :disabled="!!sending" @click="answer({ decision: 'deny' })">跳过</button>
     </div>
-    <p class="input-note">填的内容直接写进页面，不进聊天记录。</p>
+    <p class="input-note">{{ forPage ? '填的内容直接写进页面，不进聊天记录。' : '加密存在服务器上，只用来访问这个地址，不进聊天记录，也不交给模型。' }}</p>
   </form>
 </template>
 

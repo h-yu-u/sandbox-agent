@@ -1,4 +1,5 @@
 import type { InputField } from '../core/harness.js';
+import type { Repo } from './git/service.js';
 import type { HarnessKind } from '../types.js';
 
 export type ConversationKind = 'main' | 'side';
@@ -10,7 +11,7 @@ export interface Conversation {
   summary: string;
   /** Messages up to this row are covered by `summary`. */
   summaryUpTo: number;
-  /** The QA Studio session (and so the sandbox and live browser) this conversation drives. */
+  /** The workspace session (and so the sandbox and live browser) this conversation drives. */
   qaSessionId: string | null;
   /** A sandbox the agent created for a conversation with no QA session. */
   sandboxId: string | null;
@@ -82,8 +83,11 @@ export interface TurnStatus {
   waiting?:
     | { kind: 'takeover'; reason: string }
     | { kind: 'approval'; reason: string; approvalId: string; risk: string }
-    | { kind: 'input'; reason: string; approvalId: string; fields: InputField[] };
+    | { kind: 'input'; reason: string; approvalId: string; fields: InputField[]; purpose: InputPurpose };
 }
+
+/** Where a form's values go: typed into the page under test, or kept by the server as a token. */
+export type InputPurpose = 'page' | 'credential';
 
 export interface Turn {
   id: string;
@@ -118,7 +122,7 @@ export interface AgentStep {
   tokens: number | null;
 }
 
-export type JobKind = 'qa' | 'code' | 'replay';
+export type JobKind = 'qa' | 'code' | 'task' | 'replay';
 export type JobState = 'queued' | 'running' | 'done' | 'failed' | 'stopped' | 'lost';
 
 /** One piece of sandbox work. In the background it outlives the turn that started it. */
@@ -157,6 +161,7 @@ export interface Approval {
   kind: 'approval' | 'input';
   /** What to fill in. What the user typed is never kept here. */
   fields: InputField[];
+  purpose: InputPurpose;
   state: ApprovalState;
   /** What the user added when deciding. */
   note: string;
@@ -219,6 +224,8 @@ export type AgentEventBody =
   | { type: 'turn.end'; turnId: string; status: TurnState; stats: TurnStats; messageId: string | null; suggestion: Suggestion | null }
   | { type: 'job'; job: Job }
   | { type: 'approval'; approval: Approval }
+  /** The conversation's code repository was fetched, changed or removed. */
+  | { type: 'repo'; repo: Repo | null }
   /** Approvals, tasks, memories or schedules changed somewhere: refetch the inbox. */
   | { type: 'inbox' }
   /** Events were missed (restart, or too far behind): reload the conversation. */

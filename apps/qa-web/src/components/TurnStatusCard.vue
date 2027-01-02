@@ -158,6 +158,9 @@ const TOOL_ICONS: Record<string, string> = {
   schedule_create: 'clock',
   schedule_cancel: 'clock',
   ask_approval: 'shield',
+  repo_open: 'git',
+  repo_changes: 'diff',
+  repo_deliver: 'git',
 };
 
 function stepIcon(s: AgentStep): string {
@@ -222,7 +225,7 @@ function stepState(s: AgentStep): 'run' | 'ok' | 'fail' | 'none' {
       <button type="button" class="btn-secondary small" :disabled="deciding" @click="decide(false)">拒绝</button>
       <button type="button" class="btn-primary small" :disabled="deciding" @click="decide(true)">同意</button>
     </div>
-    <InputForm v-else-if="input" :id="input.approvalId" :key="input.approvalId" class="turn-form" :fields="input.fields" />
+    <InputForm v-else-if="input" :id="input.approvalId" :key="input.approvalId" class="turn-form" :fields="input.fields" :purpose="input.purpose" />
     <div v-else-if="canBackground && turn" class="turn-actions quiet">
       <button type="button" class="turn-link" @click="emit('background', turn.id)">不等了，转到后台</button>
     </div>

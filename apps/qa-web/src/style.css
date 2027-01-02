@@ -161,27 +161,71 @@ button:disabled {
   background: #fafbfc;
 }
 
-.target-label {
-  font-size: 12px;
-  font-weight: 600;
+.context-chip,
+.context-url {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  font: inherit;
+  font-size: 13px;
   color: var(--text-muted);
+}
+
+.context-chip {
+  text-align: left;
+  cursor: pointer;
+}
+
+.context-chip:hover,
+.context-chip.active,
+.context-url:focus-within {
+  border-color: var(--accent);
+}
+
+.context-chip.ready {
+  color: var(--text);
+}
+
+.context-chip.error {
+  color: var(--err);
+}
+
+.context-chip > svg,
+.context-url > svg {
+  flex: none;
+  color: var(--text-muted);
+}
+
+.context-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .target-input {
   flex: 1;
-  height: 32px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--border);
-  background: var(--surface);
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
   font-size: 13px;
   color: var(--text);
   outline: none;
 }
 
-.target-input:focus {
-  border-color: var(--accent);
+.text-link {
+  color: var(--accent);
+  overflow-wrap: anywhere;
 }
 
 .alert-banner {
@@ -538,6 +582,12 @@ button:disabled {
   background: var(--accent-soft);
 }
 
+.panel-toggle.danger:hover:not(:disabled) {
+  color: var(--err);
+  border-color: #fecaca;
+  background: var(--err-soft);
+}
+
 .panel-badge {
   position: absolute;
   top: -6px;
@@ -812,6 +862,11 @@ button:disabled {
   font-size: 11px;
   font-weight: 600;
   background: var(--surface-subtle);
+}
+
+.tab-badge.info {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .tab-badge.passed {

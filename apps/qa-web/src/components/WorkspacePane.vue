@@ -1,12 +1,18 @@
 <script setup lang="ts">
 import type { QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
+import type { Changes, Repo } from '../types/agent';
 import type { RightTab } from '../composables/useQaStudio';
+import ChangesPane from './ChangesPane.vue';
 import ReplayPane from './ReplayPane.vue';
 import ReportPane from './ReportPane.vue';
 
 defineProps<{
   session: QaSession | null;
   activeTab: RightTab;
+  repo: Repo | null;
+  changes: Changes | null;
+  isLoadingChanges: boolean;
+  changesError: string | null;
   isRunning: boolean;
   isRefreshingReport: boolean;
   needHumanReason: string | null;
@@ -22,6 +28,9 @@ const emit = defineEmits<{
   refreshReport: [];
   refreshFiles: [];
   createSession: [];
+  refreshChanges: [];
+  addRepo: [];
+  deliver: [];
   refreshReplay: [report?: string];
   runReplay: [input: { cases: string[]; repeat: number; mode: 'semantic' | 'interactive'; strict: boolean }];
   stopReplay: [];
@@ -40,7 +49,18 @@ const emit = defineEmits<{
           :aria-selected="activeTab === 'browser'"
           @click="emit('switchTab', 'browser')"
         >
-          实时浏览器
+          浏览器
+        </button>
+        <button
+          type="button"
+          role="tab"
+          class="tab-btn"
+          :class="{ active: activeTab === 'changes' }"
+          :aria-selected="activeTab === 'changes'"
+          @click="emit('switchTab', 'changes')"
+        >
+          改动
+          <span v-if="changes?.files.length" class="tab-badge info">{{ changes.files.length }}</span>
         </button>
         <button
           type="button"
@@ -76,27 +96,26 @@ const emit = defineEmits<{
           :aria-selected="activeTab === 'dev'"
           @click="emit('switchTab', 'dev')"
         >
-          开发者视图
+          文件
         </button>
       </div>
 
       <div v-if="session" class="browser-status">
         <span v-if="needHumanReason" class="live-pill warn">等待接管 · 直接点击画面操作</span>
         <span v-else-if="isReplaying" class="live-pill running">正在回放用例</span>
-        <span v-else-if="isRunning" class="live-pill running">Agent 正在操作浏览器</span>
-        <span v-else class="live-pill ready">浏览器就绪 · 可直接点击接管</span>
-        <a :href="session.vncUrl" target="_blank" rel="noopener noreferrer" class="ext-link">
-          独立窗口打开 ↗
-        </a>
+        <span v-else-if="isRunning" class="live-pill running">Agent 正在用这台沙箱</span>
+        <span v-else class="live-pill ready">沙箱就绪 · 浏览器可直接点</span>
+        <a v-if="activeTab === 'browser'" :href="session.vncUrl" target="_blank" rel="noopener noreferrer" class="ext-link">独立窗口打开 ↗</a>
+        <a v-else-if="session.ideUrl" :href="session.ideUrl" target="_blank" rel="noopener noreferrer" class="ext-link">在编辑器里打开 ↗</a>
       </div>
     </header>
 
     <div v-if="!session" class="workspace-empty">
       <div class="workspace-empty-card">
-        <h2>启动你的云端 QA 浏览器</h2>
-        <p>每个会话都会分配一个独立隔离的 Chromium 沙箱，你可以实时观看 Agent 执行，并在需要时接管鼠标键盘。</p>
+        <h2>Agent 在这里动手</h2>
+        <p>每个会话有一台独立的云端沙箱，带浏览器、终端和编辑器。你能实时看它做事，需要时自己接手。</p>
         <button type="button" class="btn-primary" @click="emit('createSession')">
-          立即启动浏览器会话
+          启动沙箱
         </button>
       </div>
     </div>
@@ -110,6 +129,18 @@ const emit = defineEmits<{
           title="沙箱实时浏览器"
         />
       </div>
+
+      <ChangesPane
+        v-if="activeTab === 'changes'"
+        :repo="repo"
+        :changes="changes"
+        :loading="isLoadingChanges"
+        :error="changesError"
+        :busy="isRunning"
+        @refresh="emit('refreshChanges')"
+        @add-repo="emit('addRepo')"
+        @deliver="emit('deliver')"
+      />
 
       <ReportPane
         v-if="activeTab === 'report'"

@@ -402,7 +402,7 @@ function addToolCall(out: ParsedHarnessChunk, name: string, input: unknown): voi
   out.steps.push({ kind: 'tool_call', title: view.title, detail: view.detail, icon: view.icon, target: view.target });
 }
 
-function truncate(s: string, maxLen: number): string {
+export function truncate(s: string, maxLen: number): string {
   return s.length <= maxLen ? s : `${s.slice(0, maxLen)}…`;
 }
 

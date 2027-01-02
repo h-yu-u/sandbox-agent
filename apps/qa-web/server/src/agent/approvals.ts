@@ -5,7 +5,7 @@
 import crypto from 'node:crypto';
 import type { InputField } from '../core/harness.js';
 import type { AgentStore } from './store.js';
-import type { Approval, ApprovalState } from './types.js';
+import type { Approval, ApprovalState, InputPurpose } from './types.js';
 
 export interface ApprovalRequest {
   conversationId: string;
@@ -15,6 +15,7 @@ export interface ApprovalRequest {
   risk?: string;
   /** Makes it a form: what the user should fill in. */
   fields?: InputField[];
+  purpose?: InputPurpose;
   signal?: AbortSignal;
 }
 
@@ -24,7 +25,7 @@ export interface Settled {
   values: Record<string, string>;
 }
 
-const MAX_VALUE = 500;
+const MAX_VALUE = 2000;
 
 /** Checks what the user filled in against the form. Returns the values, or what is wrong with them. */
 export function checkValues(fields: InputField[], raw: unknown): { values: Record<string, string> } | { error: string } {
@@ -51,7 +52,7 @@ export interface ApprovalCenterOptions {
 export class ApprovalCenter {
   private readonly waiting = new Map<
     string,
-    { fields: InputField[]; settle(state: Exclude<ApprovalState, 'pending'>, note: string, values?: Record<string, string>): Approval }
+    { fields: InputField[]; purpose: InputPurpose; settle(state: Exclude<ApprovalState, 'pending'>, note: string, values?: Record<string, string>): Approval }
   >();
   private readonly timeoutMs: number;
 
@@ -74,6 +75,7 @@ export class ApprovalCenter {
       risk: req.risk ?? '',
       kind: fields.length ? 'input' : 'approval',
       fields,
+      purpose: req.purpose ?? 'page',
       state: 'pending',
       note: '',
       createdAt: new Date().toISOString(),
@@ -94,7 +96,7 @@ export class ApprovalCenter {
       };
       const timer = setTimeout(() => settle('expired', ''), this.timeoutMs);
       timer.unref?.();
-      this.waiting.set(approval.id, { fields, settle });
+      this.waiting.set(approval.id, { fields, purpose: approval.purpose, settle });
       if (req.signal?.aborted) onAbort();
       else req.signal?.addEventListener('abort', onAbort, { once: true });
     });
@@ -121,7 +123,7 @@ export class ApprovalCenter {
   /** The user would rather do it in the live browser than fill in the form. */
   takeOver(id: string): Approval | null {
     const w = this.waiting.get(id);
-    return w?.fields.length ? w.settle('manual', '') : null;
+    return w?.fields.length && w.purpose === 'page' ? w.settle('manual', '') : null;
   }
 
   isWaiting(id: string): boolean {

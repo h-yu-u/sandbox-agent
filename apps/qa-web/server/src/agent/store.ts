@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { GitConnection } from './git/connections.js';
 import type {
   AgentMessage,
   AgentStep,
@@ -117,6 +118,16 @@ CREATE TABLE IF NOT EXISTS schedule (
   last_summary TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS repo (
+  conversation_id TEXT PRIMARY KEY,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS git_connection (
+  id TEXT PRIMARY KEY,
+  host TEXT NOT NULL UNIQUE,
+  data TEXT NOT NULL,
+  token TEXT NOT NULL
+);
 `;
 
 /** Columns added after the first release, so an existing agent.db keeps working. */
@@ -134,6 +145,7 @@ const ADDED_COLUMNS: [table: string, column: string, decl: string][] = [
   ['job', 'target', "TEXT NOT NULL DEFAULT ''"],
   ['approval', 'kind', "TEXT NOT NULL DEFAULT 'approval'"],
   ['approval', 'fields', "TEXT NOT NULL DEFAULT '[]'"],
+  ['approval', 'purpose', "TEXT NOT NULL DEFAULT 'page'"],
 ];
 
 type Row = Record<string, unknown>;
@@ -247,12 +259,51 @@ export class AgentStore {
       this.db.prepare('DELETE FROM step WHERE turn_id = ?').run(s(t.id));
       this.db.prepare('DELETE FROM job WHERE turn_id = ?').run(s(t.id));
     }
-    for (const table of ['job', 'approval', 'schedule']) {
+    for (const table of ['job', 'approval', 'schedule', 'repo']) {
       this.db.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`).run(id);
     }
     this.db.prepare('DELETE FROM turn WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM message WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM conversation WHERE id = ?').run(id);
+  }
+
+  // ---- code repositories ----
+
+  getRepo<T>(conversationId: string): T | null {
+    const row = this.db.prepare('SELECT data FROM repo WHERE conversation_id = ?').get(conversationId) as Row | undefined;
+    return row ? json<T | null>(row.data, null) : null;
+  }
+
+  listRepos<T>(): T[] {
+    return (this.db.prepare('SELECT data FROM repo').all() as Row[]).map((r) => json<T | null>(r.data, null)).filter((r): r is T & {} => r !== null);
+  }
+
+  saveRepo(conversationId: string, data: unknown): void {
+    this.db
+      .prepare('INSERT INTO repo (conversation_id, data) VALUES (?, ?) ON CONFLICT(conversation_id) DO UPDATE SET data = excluded.data')
+      .run(conversationId, JSON.stringify(data));
+  }
+
+  deleteRepo(conversationId: string): void {
+    this.db.prepare('DELETE FROM repo WHERE conversation_id = ?').run(conversationId);
+  }
+
+  /** Saved Git tokens, still encrypted. */
+  listGitConnections(): { connection: GitConnection; sealed: string }[] {
+    return (this.db.prepare('SELECT data, token FROM git_connection ORDER BY host').all() as Row[]).flatMap((r) => {
+      const connection = json<GitConnection | null>(r.data, null);
+      return connection ? [{ connection, sealed: s(r.token) }] : [];
+    });
+  }
+
+  saveGitConnection(c: GitConnection, sealed: string): void {
+    this.db
+      .prepare('INSERT INTO git_connection (id, host, data, token) VALUES (?, ?, ?, ?) ON CONFLICT(host) DO UPDATE SET data = excluded.data, token = excluded.token')
+      .run(c.id, c.host, JSON.stringify(c), sealed);
+  }
+
+  deleteGitConnection(id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM git_connection WHERE id = ?').run(id).changes) > 0;
   }
 
   // ---- messages ----
@@ -475,6 +526,7 @@ export class AgentStore {
       risk: s(r.risk),
       kind: r.kind === 'input' ? 'input' : 'approval',
       fields: json<Approval['fields']>(r.fields, []),
+      purpose: r.purpose === 'credential' ? 'credential' : 'page',
       state: s(r.state) as Approval['state'],
       note: s(r.note),
       createdAt: s(r.created_at),
@@ -485,11 +537,11 @@ export class AgentStore {
   saveApproval(a: Approval): void {
     this.db
       .prepare(
-        `INSERT INTO approval (id, conversation_id, turn_id, job_id, summary, risk, kind, fields, state, note, created_at, decided_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO approval (id, conversation_id, turn_id, job_id, summary, risk, kind, fields, purpose, state, note, created_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET state = excluded.state, note = excluded.note, decided_at = excluded.decided_at`,
       )
-      .run(a.id, a.conversationId, a.turnId, a.jobId, a.summary, a.risk, a.kind, JSON.stringify(a.fields), a.state, a.note, a.createdAt, a.decidedAt);
+      .run(a.id, a.conversationId, a.turnId, a.jobId, a.summary, a.risk, a.kind, JSON.stringify(a.fields), a.purpose, a.state, a.note, a.createdAt, a.decidedAt);
   }
 
   getApproval(id: string): Approval | null {

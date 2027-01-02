@@ -1,8 +1,8 @@
-// Wires the main agent into the QA Studio BFF: storage, the model router,
-// the tools, and the sandbox each conversation works in. A conversation with
-// the id of a QA session drives that session's sandbox and live browser.
+// Wires the main agent into the BFF: storage, the model router, the tools,
+// and the sandbox each conversation works in. A conversation with the id of a
+// session drives that session's sandbox and live browser.
 // The module only reaches outside src/agent for the sandbox client, the
-// harness parsers and the QA session store, so it can move to its own
+// harness parsers and the session store, so it can move to its own
 // service later.
 import fs from 'node:fs';
 import path from 'node:path';
@@ -12,6 +12,10 @@ import type { SessionStore } from '../services/sessionStore.js';
 import type { QaSession } from '../types.js';
 import { ApprovalCenter } from './approvals.js';
 import { EventHub } from './events.js';
+import { GitConnections } from './git/connections.js';
+import { RepoService } from './git/service.js';
+import { SecretBox } from './git/secrets.js';
+import { RepoWorkspace } from './git/workspace.js';
 import { createAgentRoutes, type AgentRouteHandler } from './http.js';
 import { JobManager } from './jobs.js';
 import { MemoryBook } from './memory.js';
@@ -24,6 +28,7 @@ import type { SandboxBinding, SandboxOps } from './subagent.js';
 import { assistantTools, formatWhen } from './tools/assistant.js';
 import { builtinTools, type SandboxResolver } from './tools/builtin.js';
 import { ToolRegistry, type ToolResult } from './tools/registry.js';
+import { repoTools } from './tools/repo.js';
 import { replayWork } from './tools/work.js';
 import type { Conversation, Job, Schedule, Suggestion } from './types.js';
 
@@ -127,7 +132,8 @@ export function createAgentService(opts: {
             // Saves unless the session was deleted meanwhile.
             if (sessions.get(session.id) === session) sessions.set(session);
           },
-          busyElsewhere: () => !!session.runningProcessId && !jobs.ownsProcess(session.sandboxId, session.runningProcessId),
+          busyElsewhere: () =>
+            repos.isMoving(conv.id) || (!!session.runningProcessId && !jobs.ownsProcess(session.sandboxId, session.runningProcessId)),
         };
       }
       let sandboxId = store.getConversation(conv.id)?.sandboxId ?? conv.sandboxId;
@@ -137,9 +143,19 @@ export function createAgentService(opts: {
         sandboxId = sb.id;
         store.updateConversation(conv.id, { sandboxId });
       }
-      return { sandboxId, targetUrl: '', setRunning() {} };
+      return { sandboxId, targetUrl: '', setRunning() {}, busyElsewhere: () => repos.isMoving(conv.id) };
     },
   };
+
+  const connections = new GitConnections(store, SecretBox.fromEnv(env.AGENT_SECRET_KEY, path.join(cfg.dataDir, 'secret.key')));
+  const repos = new RepoService({
+    store,
+    connections,
+    workspace: new RepoWorkspace(sandbox),
+    sandboxOf: async (conv) => (await resolver.resolve(conv)).sandboxId,
+    busy: (conv) => jobs.active(conv.id).length > 0 || !!sessionOf(conv)?.runningProcessId,
+    onChange: (repo, conversationId) => hub.emit(conversationId, { type: 'repo', repo }),
+  });
 
   const memory = new MemoryBook(store, inboxChanged);
 
@@ -187,7 +203,8 @@ export function createAgentService(opts: {
   const scheduler = new Scheduler(store, runSchedule, { timezone: env.AGENT_TIMEZONE, onChange: inboxChanged });
 
   const tools = new ToolRegistry().register(
-    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
+    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, repos, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
+    ...repoTools({ repos, connections }),
     ...assistantTools({ store, memory, scheduler, targetUrl }),
   );
 
@@ -204,11 +221,26 @@ export function createAgentService(opts: {
       const lines = [`- 现在时间：${now}（${scheduler.timezone}）`];
       const session = sessionOf(conv);
       if (session) {
-        lines.push(session.targetUrl ? `- 目标网址：${session.targetUrl}` : '- 用户还没填目标网址，需要测试时先问一句。');
+        lines.push(session.targetUrl ? `- 目标网址：${session.targetUrl}` : '- 没有填目标网址。只有要测网页、又不知道测哪个地址时才问。');
         lines.push('- 沙箱已就绪，右侧是它的实时浏览器，用户可以随时接管。');
       } else {
         lines.push('- 需要动手时会自动准备一个沙箱。');
       }
+      const repo = repos.get(conv.id);
+      if (repo?.state === 'ready') {
+        const handed = repo.request
+          ? `，改动在 ${repo.request.kind} #${repo.request.number}（${repo.request.url}）`
+          : repo.pushed
+            ? `，改动推到了 ${repo.pushed} 分支`
+            : '';
+        lines.push(`- 代码仓库：${repo.path}（${repo.host}），在沙箱的 ${repo.dir}，基于 ${repo.baseBranch} 分支${handed}`);
+      } else if (repo?.state === 'cloning') {
+        lines.push(`- 正在拉代码仓库 ${repo.path}，还没拉完。`);
+      } else {
+        lines.push('- 没有代码仓库。用户给了仓库地址，或者要改某个仓库的代码时，用 repo_open 拉。');
+      }
+      const hosts = connections.list().map((c) => (c.account ? `${c.host}（${c.account}）` : c.host));
+      if (hosts.length) lines.push(`- 已经存了访问令牌的 Git 服务：${hosts.join('、')}`);
       for (const j of jobs.active(conv.id)) {
         const ran = formatDuration(Date.now() - Date.parse(j.createdAt));
         lines.push(`- 后台任务 ${j.id}：${j.title}，${j.state === 'queued' ? '在排队' : `已经跑了 ${ran}，现在：${j.headline}`}`);
@@ -237,6 +269,8 @@ export function createAgentService(opts: {
     approvals,
     memory,
     scheduler,
+    repos,
+    connections,
     qaSession: (id) => sessions.get(id),
     onMessage(conv, prefs) {
       const session = sessionOf(conv);

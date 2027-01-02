@@ -3,6 +3,10 @@
 import { ApprovalCenter } from '../src/agent/approvals.js';
 import { EventHub } from '../src/agent/events.js';
 import { loadPersona } from '../src/agent/index.js';
+import { GitConnections } from '../src/agent/git/connections.js';
+import { SecretBox } from '../src/agent/git/secrets.js';
+import { RepoService } from '../src/agent/git/service.js';
+import { RepoWorkspace, type GitSandbox } from '../src/agent/git/workspace.js';
 import { JobManager } from '../src/agent/jobs.js';
 import { MemoryBook } from '../src/agent/memory.js';
 import type { ModelConfig } from '../src/agent/model/config.js';
@@ -14,6 +18,7 @@ import { AgentStore } from '../src/agent/store.js';
 import { assistantTools } from '../src/agent/tools/assistant.js';
 import { builtinTools } from '../src/agent/tools/builtin.js';
 import { ToolRegistry, type ToolResult } from '../src/agent/tools/registry.js';
+import { repoTools } from '../src/agent/tools/repo.js';
 import type { AgentEvent, Job } from '../src/agent/types.js';
 
 export class ScriptedModel implements ChatModel {
@@ -116,6 +121,8 @@ export interface SetupOptions {
   context?: RuntimeDeps['context'];
   suggest?: RuntimeDeps['suggest'];
   targetUrl?: string;
+  /** Where Git commands run, when a test needs them to. */
+  git?: { sandbox: GitSandbox; root: string; shm: string };
   /** Another store, e.g. one reopened from disk. */
   store?: AgentStore;
 }
@@ -145,6 +152,19 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
       }
     },
   });
+  const connections = new GitConnections(store, SecretBox.fromEnv('k', '/nowhere'), {
+    detect: async () => 'gitea',
+    whoami: async () => ({ login: 'yu', name: 'Yu', email: 'yu@corp' }),
+  });
+  const repos = new RepoService({
+    store,
+    connections,
+    workspace: new RepoWorkspace(opts.git?.sandbox ?? sandbox, opts.git),
+    sandboxOf: async () => 'sb',
+    busy: (conv) => jobs.active(conv.id).length > 0,
+    onChange: (repo, conversationId) => hub.emit(conversationId, { type: 'repo', repo }),
+    request: async () => ({ url: 'https://git.corp/team/shop/pulls/3', number: 3 }),
+  });
   const memory = new MemoryBook(store);
   const scheduler = new Scheduler(store, async () => ({ status: 'done', summary: '' }), { timezone: 'Asia/Taipei' });
   const tools = new ToolRegistry().register(
@@ -154,7 +174,9 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
       jobs,
       sandboxes: { resolve: async () => ({ sandboxId: 'sb', targetUrl, setRunning: (p) => running.push(p) }) },
       backgroundAfterMs: opts.backgroundAfterMs,
+      repos,
     }),
+    ...repoTools({ repos, connections }),
     ...assistantTools({ store, memory, scheduler, targetUrl: () => targetUrl }),
   );
   const runtime: AgentRuntime = new AgentRuntime({
@@ -172,7 +194,7 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
   if (!store.getConversation('qa_1')) store.createConversation({ id: 'qa_1', kind: 'side', title: 't', qaSessionId: 'qa_1' });
   const events: AgentEvent[] = [];
   hub.subscribe('qa_1', null, (e) => events.push(e));
-  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, backgroundDone };
+  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, repos, connections, backgroundDone };
 }
 
 /** Waits for something to become true, for at most a second. */

@@ -43,7 +43,7 @@ function inputBrief(ask: InputAsk, state: InputAnswer['state']): string {
 const BUSY: ToolResult = {
   ok: false,
   summary: '沙箱正被占用',
-  content: { ok: false, error: '沙箱里正在跑用户从界面发起的回放，等它结束再试。' },
+  content: { ok: false, error: '沙箱里正在做别的事（用户从界面发起的回放，或者正在拉代码、推代码），等它结束再试。' },
 };
 
 export function truncate(s: string, max: number): string {
@@ -76,7 +76,7 @@ export interface SubAgentWork {
   store: AgentStore;
   sandbox: SandboxOps;
   binding: SandboxBinding;
-  kind: 'qa' | 'code';
+  kind: 'qa' | 'code' | 'task';
   harness: HarnessKind;
   model?: string;
   task: string;

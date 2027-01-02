@@ -7,6 +7,7 @@ export interface SandboxCreateResult {
   image: string;
   vnc_url: string;
   api_url: string;
+  ide_url?: string;
   preview_url?: string;
 }
 

@@ -435,7 +435,7 @@ describe('agent routes', () => {
   });
 
   it('creates the conversation of a QA session, runs a turn and resumes the event stream', async () => {
-    const { runtime, store, hub, jobs } = setup(() => say('好的，马上看。'));
+    const { runtime, store, hub, jobs, repos, connections } = setup(() => say('好的，马上看。'));
     store.deleteConversation('qa_1');
     const routes = createAgentRoutes({
       runtime,
@@ -446,6 +446,8 @@ describe('agent routes', () => {
       approvals: new ApprovalCenter(store),
       memory: new MemoryBook(store),
       scheduler: new Scheduler(store, async () => ({ status: 'done', summary: '' })),
+      repos,
+      connections,
       qaSession: (id) => (id === 'qa_9' ? ({ id: 'qa_9', title: '登录测试' } as never) : undefined),
     });
     srv = http.createServer(async (req, res) => {

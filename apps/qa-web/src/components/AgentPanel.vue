@@ -127,7 +127,7 @@ function removeSchedule(s: Schedule): void {
         <article v-for="a in pending" :key="a.id" class="panel-item warn">
           <div class="item-title">{{ a.summary }}</div>
           <div v-if="a.risk" class="item-sub">{{ a.risk }}</div>
-          <InputForm v-if="a.kind === 'input'" :id="a.id" class="item-form" :fields="a.fields" />
+          <InputForm v-if="a.kind === 'input'" :id="a.id" class="item-form" :fields="a.fields" :purpose="a.purpose" />
           <div class="item-foot">
             <button type="button" class="item-link" @click="emit('goTo', a.conversationId)">{{ titleOf(a.conversationId) }}</button>
             <span class="item-gap" />

@@ -836,6 +836,7 @@ export class AgentRuntime {
           jobId: req.jobId ?? null,
           summary: truncate(req.summary.trim(), 300),
           fields: req.fields,
+          purpose: req.purpose,
           signal: req.signal ?? signal,
         });
         const asked = this.addStep(lt, { kind: 'approval', label: `请你填写：${approval.summary}`, parentId: step.id });
@@ -845,18 +846,19 @@ export class AgentRuntime {
         }
         const { approval: a, values } = await settled;
         const labels = a.fields.map((f) => f.label).join('、');
+        const forPage = a.purpose === 'page';
         const words = {
           approved: `你填好了：${labels}`,
-          denied: '你跳过了，先测别的',
+          denied: forPage ? '你跳过了，先测别的' : '你跳过了',
           manual: '你在浏览器里处理',
-          expired: '没人回应，先测别的',
+          expired: forPage ? '没人回应，先测别的' : '没人回应',
           cancelled: '请求取消了',
           pending: '',
         }[a.state];
         this.finishStep(lt, asked, a.state === 'approved' || a.state === 'manual', words);
         if (attached) {
           lt.approvalId = null;
-          if (a.state !== 'manual') gate.setPhase('subagent', a.state === 'approved' ? '收到，正在填进页面' : words);
+          if (a.state !== 'manual') gate.setPhase(forPage ? 'subagent' : 'tool', a.state !== 'approved' ? words : forPage ? '收到，正在填进页面' : '收到，正在试这个令牌');
         }
         return { state: a.state, values };
       },

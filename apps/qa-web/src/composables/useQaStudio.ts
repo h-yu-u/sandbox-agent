@@ -1,10 +1,16 @@
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import * as agentApi from '../services/agentApi';
 import * as api from '../services/qaApi';
+import type { Changes } from '../types/agent';
 import type { HarnessKind, HealthResponse, QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
 import { useAgentChat } from './useAgentChat';
 import { useInbox } from './useInbox';
 
-export type RightTab = 'browser' | 'report' | 'replay' | 'dev';
+export type RightTab = 'browser' | 'changes' | 'report' | 'replay' | 'dev';
+
+/** What the server calls a session nobody named; the first message names it. */
+const UNNAMED = '新会话';
+const CHANGES_POLL_MS = 6000;
 
 export function useQaStudio() {
   const health = ref<HealthResponse | null>(null);
@@ -18,6 +24,10 @@ export function useQaStudio() {
   const workspaceFiles = ref<WorkspaceFileEntry[]>([]);
   const replay = ref<ReplayOverview | null>(null);
   const replayOutput = ref('');
+  const changes = ref<Changes | null>(null);
+  const isLoadingChanges = ref(false);
+  const changesError = ref<string | null>(null);
+  const repoPanelOpen = ref(false);
   const isLoadingReplay = ref(false);
   const isReplaying = ref(false);
 
@@ -28,7 +38,7 @@ export function useQaStudio() {
 
   const inbox = useInbox();
 
-  // The chat goes to the main agent: one conversation per QA session (same id).
+  // The chat goes to the main agent: one conversation per session (same id).
   const agent = useAgentChat({
     onInbox: () => void inbox.refresh(),
     onTurnEnd: () => {
@@ -51,6 +61,63 @@ export function useQaStudio() {
   watch(activeNeedHuman, (reason) => {
     if (reason) activeTab.value = 'browser';
   });
+
+  let changesSeq = 0;
+  /** Reads what changed in the code. Quiet: a poll, which shows no spinner and no error. */
+  async function refreshChanges(quiet = false): Promise<void> {
+    const id = agent.conversationId.value;
+    if (!id || agent.repo.value?.state !== 'ready') {
+      changes.value = null;
+      return;
+    }
+    const seq = ++changesSeq;
+    if (!quiet) isLoadingChanges.value = true;
+    try {
+      const next = await agentApi.fetchChanges(id);
+      if (seq !== changesSeq || id !== agent.conversationId.value) return;
+      const first = !!next?.files.length && !!changes.value && !changes.value.files.length;
+      changes.value = next;
+      changesError.value = null;
+      // The first change of a conversation brings its view to the front.
+      if (first && activeTab.value === 'browser' && !activeNeedHuman.value) activeTab.value = 'changes';
+    } catch (err) {
+      if (seq === changesSeq && !quiet) changesError.value = err instanceof Error ? err.message : '读取改动失败';
+    } finally {
+      if (seq === changesSeq) isLoadingChanges.value = false;
+    }
+  }
+
+  // The server says so whenever the repository was fetched, worked on or pushed.
+  watch(
+    () => [agent.conversationId.value, agent.repo.value?.url, agent.repo.value?.state, agent.repo.value?.updatedAt].join(' '),
+    (_now, before) => {
+      if (!before?.startsWith(`${agent.conversationId.value} `)) changes.value = null;
+      void refreshChanges(!!changes.value);
+    },
+  );
+  const changesPoll = setInterval(() => {
+    if (activeTab.value === 'changes' && isSandboxBusy.value && !document.hidden) void refreshChanges(true);
+  }, CHANGES_POLL_MS);
+  onBeforeUnmount(() => clearInterval(changesPoll));
+
+  async function openRepo(input: agentApi.OpenRepoInput): Promise<string> {
+    const session = activeSession.value ?? (await createNewSession());
+    if (!session) throw new Error(errorMessage.value ?? '创建沙箱失败');
+    const res = await agentApi.openRepo(session.id, input);
+    if (agent.conversationId.value === session.id) agent.repo.value = res.repo;
+    return res.note;
+  }
+
+  async function removeRepo(): Promise<void> {
+    const id = agent.conversationId.value;
+    if (!id) return;
+    try {
+      await agentApi.removeRepo(id);
+      if (agent.conversationId.value === id) agent.repo.value = null;
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '移除失败';
+    }
+  }
 
   const availableModels = computed(() => {
     const models = activeSession.value?.models ?? [];
@@ -93,7 +160,7 @@ export function useQaStudio() {
       }
       void inbox.refresh();
     } catch (err) {
-      errorMessage.value = err instanceof Error ? err.message : '无法连接 QA 服务';
+      errorMessage.value = err instanceof Error ? err.message : '连不上服务';
     } finally {
       isLoadingInit.value = false;
     }
@@ -122,12 +189,13 @@ export function useQaStudio() {
     }
   }
 
-  async function createNewSession(): Promise<QaSession | null> {
+  async function createNewSession(title?: string): Promise<QaSession | null> {
     if (isCreatingSession.value) return null;
     isCreatingSession.value = true;
     errorMessage.value = null;
     try {
       const created = await api.createSession({
+        title,
         targetUrl: targetUrlInput.value.trim(),
         harness: selectedHarness.value,
         model: selectedModel.value,
@@ -139,7 +207,7 @@ export function useQaStudio() {
       await agent.open(created.id);
       return created;
     } catch (err) {
-      errorMessage.value = err instanceof Error ? err.message : '创建测试沙箱失败';
+      errorMessage.value = err instanceof Error ? err.message : '创建沙箱失败';
       return null;
     } finally {
       isCreatingSession.value = false;
@@ -177,10 +245,14 @@ export function useQaStudio() {
     if (!trimmed) return;
     errorMessage.value = null;
 
+    const title = trimmed.split('\n')[0].slice(0, 24);
     let session = activeSession.value;
     if (!session) {
-      session = await createNewSession();
+      session = await createNewSession(title);
       if (!session) return;
+    } else if (session.title === UNNAMED) {
+      session.title = title;
+      void api.updateSession(session.id, { title }).catch(() => undefined);
     }
     if (agent.conversationId.value !== session.id) await agent.open(session.id);
     session.targetUrl = targetUrlInput.value.trim();
@@ -276,6 +348,8 @@ export function useQaStudio() {
     activeTab.value = tab;
     if (tab === 'replay') {
       await refreshReplay();
+    } else if (tab === 'changes') {
+      await refreshChanges();
     } else if (tab === 'report') {
       await refreshReport();
     } else if (tab === 'dev') {
@@ -324,6 +398,14 @@ export function useQaStudio() {
     refreshReport,
     refreshFiles,
     switchRightTab,
+    repo: agent.repo,
+    repoPanelOpen,
+    openRepo,
+    removeRepo,
+    changes,
+    isLoadingChanges,
+    changesError,
+    refreshChanges,
     replay,
     replayOutput,
     isLoadingReplay,

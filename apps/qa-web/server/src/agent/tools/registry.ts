@@ -4,7 +4,7 @@
 // required `intent`: one sentence for the user, which becomes the headline.
 import type { InputAsk } from '../../core/harness.js';
 import type { ToolSpec } from '../model/types.js';
-import type { ApprovalState, Conversation, ToolChip } from '../types.js';
+import type { ApprovalState, Conversation, InputPurpose, ToolChip } from '../types.js';
 
 export const INTENT_DESCRIPTION = '用一句话告诉用户你为什么做这一步，不超过 20 个字，不写命令名。';
 
@@ -21,7 +21,7 @@ export interface ApprovalAnswer {
   note: string;
 }
 
-/** How the user answered a form. The values are for the page under test only: keep them out of steps, results and prompts. */
+/** How the user answered a form. The values are for the page under test or the token store only: keep them out of steps, results and prompts. */
 export interface InputAnswer {
   state: ApprovalState;
   values: Record<string, string>;
@@ -51,7 +51,7 @@ export interface ToolContext {
   /** Ask the user to approve something; resolves when they decide, or nobody does. */
   askApproval(req: { summary: string; risk?: string; jobId?: string; signal?: AbortSignal }): Promise<ApprovalAnswer>;
   /** Ask the user to fill something in. `values` is set only when they did. */
-  askInput(req: InputAsk & { jobId?: string; signal?: AbortSignal }): Promise<InputAnswer>;
+  askInput(req: InputAsk & { purpose?: InputPurpose; jobId?: string; signal?: AbortSignal }): Promise<InputAnswer>;
   /** Resolves when the user presses "转到后台". */
   backgroundRequested: Promise<void>;
   /** The work goes on without the turn: stop driving its status card. */

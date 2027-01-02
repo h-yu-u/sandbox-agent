@@ -125,7 +125,7 @@ export class StatusGate {
   }
 
   /** The card waits for the user: to act in the live browser, or to answer `ask`. */
-  wait(reason: string, ask?: Pick<Approval, 'id' | 'risk' | 'kind' | 'fields'>): void {
+  wait(reason: string, ask?: Pick<Approval, 'id' | 'risk' | 'kind' | 'fields' | 'purpose'>): void {
     if (this.closed) return;
     this.clearHeadlineTimer();
     // The tool that led here is over; its chip must not come back after the answer.
@@ -135,7 +135,7 @@ export class StatusGate {
     this.state.waiting = !ask
       ? { kind: 'takeover', reason }
       : ask.kind === 'input'
-        ? { kind: 'input', reason, approvalId: ask.id, fields: ask.fields }
+        ? { kind: 'input', reason, approvalId: ask.id, fields: ask.fields, purpose: ask.purpose }
         : { kind: 'approval', reason, approvalId: ask.id, risk: ask.risk };
     this.applyHeadline(reason);
   }
