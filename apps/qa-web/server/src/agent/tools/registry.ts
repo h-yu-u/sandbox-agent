@@ -3,7 +3,7 @@
 // `intent` empty, and how to run it. Every schema handed to the model gets a
 // required `intent`: one sentence for the user, which becomes the headline.
 import type { ToolSpec } from '../model/types.js';
-import type { Conversation, ToolChip } from '../types.js';
+import type { ApprovalState, Conversation, ToolChip } from '../types.js';
 
 export const INTENT_DESCRIPTION = '用一句话告诉用户你为什么做这一步，不超过 20 个字，不写命令名。';
 
@@ -11,6 +11,13 @@ export interface JsonSchemaObject {
   type: 'object';
   properties: Record<string, Record<string, unknown>>;
   required?: string[];
+}
+
+export interface ApprovalAnswer {
+  approved: boolean;
+  state: ApprovalState;
+  /** What the user added. */
+  note: string;
 }
 
 /** What a tool gets to report progress while it runs. */
@@ -34,6 +41,14 @@ export interface ToolContext {
   endChildStep(id: string, ok: boolean, detail?: string): void;
   /** Switch the rest of the turn to the strong model. */
   useStrongModel(): void;
+  /** Ask the user to approve something; resolves when they decide, or nobody does. */
+  askApproval(req: { summary: string; risk?: string; jobId?: string; signal?: AbortSignal }): Promise<ApprovalAnswer>;
+  /** Resolves when the user presses "转到后台". */
+  backgroundRequested: Promise<void>;
+  /** The work goes on without the turn: stop driving its status card. */
+  detach(): void;
+  /** Closes this call's log entry once background work ends. */
+  finishStep(ok: boolean, summary?: string): void;
 }
 
 export interface ToolResult {
@@ -44,6 +59,8 @@ export interface ToolResult {
   summary?: string;
   /** Set when the work stopped to wait for a person. */
   needHuman?: string;
+  /** The work went to the background: its log entry stays open until it ends. */
+  background?: boolean;
 }
 
 export interface ToolDef {
@@ -53,6 +70,7 @@ export interface ToolDef {
   /** Friendly name on the tool chip, e.g. 浏览器测试. */
   label: string;
   icon: string;
+  /** 'high': the user approves every call before it runs. */
   risk: 'low' | 'high';
   /** What the call acts on, for the chip. */
   target?(args: Record<string, unknown>): string | undefined;

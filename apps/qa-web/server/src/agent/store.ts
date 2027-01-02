@@ -7,13 +7,19 @@ import { DatabaseSync } from 'node:sqlite';
 import type {
   AgentMessage,
   AgentStep,
+  Approval,
   Conversation,
   ConversationKind,
   Job,
+  Memory,
+  MessageKind,
+  Schedule,
+  Suggestion,
   Turn,
   TurnState,
   TurnStats,
   TurnStatus,
+  TurnTrigger,
 } from './types.js';
 
 const SCHEMA = `
@@ -73,7 +79,60 @@ CREATE TABLE IF NOT EXISTS job (
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS approval (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  turn_id TEXT NOT NULL,
+  job_id TEXT,
+  summary TEXT NOT NULL,
+  risk TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS approval_state ON approval (state, created_at);
+CREATE TABLE IF NOT EXISTS memory (
+  id TEXT PRIMARY KEY,
+  scope TEXT NOT NULL,
+  content TEXT NOT NULL,
+  source TEXT NOT NULL,
+  conversation_id TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS schedule (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  cron TEXT NOT NULL,
+  timezone TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  cases TEXT NOT NULL DEFAULT '[]',
+  repeat INTEGER NOT NULL DEFAULT 1,
+  task TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1,
+  next_run_at TEXT,
+  last_run_at TEXT,
+  last_status TEXT,
+  last_summary TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
 `;
+
+/** Columns added after the first release, so an existing agent.db keeps working. */
+const ADDED_COLUMNS: [table: string, column: string, decl: string][] = [
+  ['conversation', 'summary_upto', 'INTEGER NOT NULL DEFAULT 0'],
+  ['message', 'kind', "TEXT NOT NULL DEFAULT 'chat'"],
+  ['turn', 'trigger_kind', "TEXT NOT NULL DEFAULT 'user'"],
+  ['turn', 'label', 'TEXT'],
+  ['turn', 'suggestion', 'TEXT'],
+  ['job', 'conversation_id', "TEXT NOT NULL DEFAULT ''"],
+  ['job', 'kind', "TEXT NOT NULL DEFAULT 'qa'"],
+  ['job', 'title', "TEXT NOT NULL DEFAULT ''"],
+  ['job', 'background', 'INTEGER NOT NULL DEFAULT 0'],
+  ['job', 'headline', "TEXT NOT NULL DEFAULT ''"],
+  ['job', 'target', "TEXT NOT NULL DEFAULT ''"],
+];
 
 type Row = Record<string, unknown>;
 
@@ -99,6 +158,8 @@ export const EMPTY_STATS: TurnStats = { elapsedMs: 0, toolCalls: 0, steps: 0, to
 export class AgentStore {
   private readonly db: DatabaseSync;
   private stepSeq = 0;
+  /** Jobs that were running when the BFF last stopped; their conversations are told at startup. */
+  readonly lostJobs: Job[];
 
   /** `file` is a path, or ':memory:' for tests. */
   constructor(file: string) {
@@ -106,12 +167,20 @@ export class AgentStore {
     this.db = new DatabaseSync(file);
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec(SCHEMA);
+    for (const [table, column, decl] of ADDED_COLUMNS) {
+      const cols = this.db.prepare(`PRAGMA table_info(${table})`).all() as Row[];
+      if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+    }
+    this.db.exec('CREATE INDEX IF NOT EXISTS job_conv ON job (conversation_id)');
     const row = this.db.prepare('SELECT MAX(seq) AS m FROM step').get() as Row | undefined;
     this.stepSeq = Number(row?.m ?? 0) || 0;
     // A turn that was running when the BFF stopped cannot resume: close it.
     const now = new Date().toISOString();
     this.db.prepare("UPDATE turn SET status = 'error', ended_at = ? WHERE status = 'running'").run(now);
-    this.db.prepare("UPDATE job SET state = 'lost', updated_at = ? WHERE state = 'running'").run(now);
+    this.lostJobs = (this.db.prepare("SELECT * FROM job WHERE state IN ('running', 'queued')").all() as Row[]).map((r) => this.job(r));
+    this.db.prepare("UPDATE job SET state = 'lost', updated_at = ? WHERE state IN ('running', 'queued')").run(now);
+    this.db.prepare("UPDATE approval SET state = 'expired', decided_at = ? WHERE state = 'pending'").run(now);
+    this.db.prepare("UPDATE schedule SET last_status = 'failed', last_summary = '服务重启，这次没跑完' WHERE last_status = 'running'").run();
   }
 
   close(): void {
@@ -126,6 +195,7 @@ export class AgentStore {
       kind: s(row.kind) === 'main' ? 'main' : 'side',
       title: s(row.title),
       summary: s(row.summary),
+      summaryUpTo: Number(row.summary_upto ?? 0) || 0,
       qaSessionId: sn(row.qa_session_id),
       sandboxId: sn(row.sandbox_id),
       harnessSessions: json(row.harness_sessions, {}),
@@ -160,13 +230,13 @@ export class AgentStore {
     return (this.db.prepare('SELECT * FROM conversation ORDER BY updated_at DESC').all() as Row[]).map((r) => this.conv(r));
   }
 
-  updateConversation(id: string, patch: Partial<Pick<Conversation, 'title' | 'summary' | 'sandboxId' | 'harnessSessions'>>): void {
+  updateConversation(id: string, patch: Partial<Pick<Conversation, 'title' | 'summary' | 'summaryUpTo' | 'sandboxId' | 'harnessSessions'>>): void {
     const cur = this.getConversation(id);
     if (!cur) return;
     const next = { ...cur, ...patch };
     this.db
-      .prepare('UPDATE conversation SET title = ?, summary = ?, sandbox_id = ?, harness_sessions = ?, updated_at = ? WHERE id = ?')
-      .run(next.title, next.summary, next.sandboxId, JSON.stringify(next.harnessSessions), new Date().toISOString(), id);
+      .prepare('UPDATE conversation SET title = ?, summary = ?, summary_upto = ?, sandbox_id = ?, harness_sessions = ?, updated_at = ? WHERE id = ?')
+      .run(next.title, next.summary, next.summaryUpTo, next.sandboxId, JSON.stringify(next.harnessSessions), new Date().toISOString(), id);
   }
 
   deleteConversation(id: string): void {
@@ -174,6 +244,9 @@ export class AgentStore {
     for (const t of turns) {
       this.db.prepare('DELETE FROM step WHERE turn_id = ?').run(s(t.id));
       this.db.prepare('DELETE FROM job WHERE turn_id = ?').run(s(t.id));
+    }
+    for (const table of ['job', 'approval', 'schedule']) {
+      this.db.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`).run(id);
     }
     this.db.prepare('DELETE FROM turn WHERE conversation_id = ?').run(id);
     this.db.prepare('DELETE FROM message WHERE conversation_id = ?').run(id);
@@ -186,24 +259,44 @@ export class AgentStore {
     // A turn can finish after its conversation was deleted: drop its messages.
     if (!this.db.prepare('SELECT 1 FROM conversation WHERE id = ?').get(m.conversationId)) return;
     this.db
-      .prepare('INSERT INTO message (id, conversation_id, turn_id, role, content, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(m.id, m.conversationId, m.turnId, m.role, m.content, m.createdAt);
+      .prepare('INSERT INTO message (id, conversation_id, turn_id, role, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(m.id, m.conversationId, m.turnId, m.role, m.kind, m.content, m.createdAt);
     this.db.prepare('UPDATE conversation SET updated_at = ? WHERE id = ?').run(m.createdAt, m.conversationId);
+  }
+
+  private message(r: Row): AgentMessage {
+    return {
+      id: s(r.id),
+      conversationId: s(r.conversation_id),
+      turnId: sn(r.turn_id),
+      role: s(r.role) === 'user' ? 'user' : 'assistant',
+      kind: (s(r.kind) || 'chat') as MessageKind,
+      content: s(r.content),
+      createdAt: s(r.created_at),
+    };
   }
 
   /** The conversation's messages, oldest first; `limit` keeps the newest ones. */
   listMessages(conversationId: string, limit = 500): AgentMessage[] {
     const rows = this.db
-      .prepare('SELECT * FROM message WHERE conversation_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?')
+      .prepare('SELECT * FROM message WHERE conversation_id = ? ORDER BY rowid DESC LIMIT ?')
       .all(conversationId, limit) as Row[];
-    return rows.reverse().map((r) => ({
-      id: s(r.id),
-      conversationId: s(r.conversation_id),
-      turnId: sn(r.turn_id),
-      role: s(r.role) === 'user' ? 'user' : 'assistant',
-      content: s(r.content),
-      createdAt: s(r.created_at),
-    }));
+    return rows.reverse().map((r) => this.message(r));
+  }
+
+  /** Messages after row `after` (the part the summary does not cover), with their row numbers. */
+  messagesAfter(conversationId: string, after: number): (AgentMessage & { row: number })[] {
+    const rows = this.db
+      .prepare('SELECT rowid AS row_no, * FROM message WHERE conversation_id = ? AND rowid > ? ORDER BY rowid')
+      .all(conversationId, after) as Row[];
+    return rows.map((r) => ({ ...this.message(r), row: Number(r.row_no) }));
+  }
+
+  /** Moves an interjection that came too late into the turn it starts. */
+  moveMessage(id: string, turnId: string, kind: MessageKind): AgentMessage | null {
+    this.db.prepare('UPDATE message SET turn_id = ?, kind = ? WHERE id = ?').run(turnId, kind, id);
+    const row = this.db.prepare('SELECT * FROM message WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.message(row) : null;
   }
 
   // ---- turns ----
@@ -213,23 +306,26 @@ export class AgentStore {
       id: s(row.id),
       conversationId: s(row.conversation_id),
       status: s(row.status) as TurnState,
+      trigger: (s(row.trigger_kind) || 'user') as TurnTrigger,
+      label: sn(row.label),
       startedAt: s(row.started_at),
       endedAt: sn(row.ended_at),
       stats: { ...EMPTY_STATS, ...json<Partial<TurnStats>>(row.stats, {}) },
+      suggestion: json<Suggestion | null>(row.suggestion, null),
       final: json<TurnStatus | null>(row.final_status, null),
     };
   }
 
-  createTurn(t: { id: string; conversationId: string; startedAt: string }): void {
+  createTurn(t: { id: string; conversationId: string; startedAt: string; trigger?: TurnTrigger; label?: string | null }): void {
     this.db
-      .prepare("INSERT INTO turn (id, conversation_id, status, started_at, stats) VALUES (?, ?, 'running', ?, ?)")
-      .run(t.id, t.conversationId, t.startedAt, JSON.stringify(EMPTY_STATS));
+      .prepare("INSERT INTO turn (id, conversation_id, status, trigger_kind, label, started_at, stats) VALUES (?, ?, 'running', ?, ?, ?, ?)")
+      .run(t.id, t.conversationId, t.trigger ?? 'user', t.label ?? null, t.startedAt, JSON.stringify(EMPTY_STATS));
   }
 
-  endTurn(id: string, status: TurnState, stats: TurnStats, final: TurnStatus): void {
+  endTurn(id: string, status: TurnState, stats: TurnStats, final: TurnStatus, suggestion: Suggestion | null = null): void {
     this.db
-      .prepare('UPDATE turn SET status = ?, ended_at = ?, stats = ?, final_status = ? WHERE id = ?')
-      .run(status, new Date().toISOString(), JSON.stringify(stats), JSON.stringify(final), id);
+      .prepare('UPDATE turn SET status = ?, ended_at = ?, stats = ?, final_status = ?, suggestion = ? WHERE id = ?')
+      .run(status, new Date().toISOString(), JSON.stringify(stats), JSON.stringify(final), suggestion ? JSON.stringify(suggestion) : null, id);
   }
 
   getTurn(id: string): Turn | null {
@@ -297,33 +393,213 @@ export class AgentStore {
 
   // ---- jobs ----
 
-  createJob(j: Omit<Job, 'createdAt' | 'updatedAt'>): void {
-    const now = new Date().toISOString();
-    this.db
-      .prepare(
-        'INSERT INTO job (id, turn_id, sandbox_id, harness, process_id, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
-      )
-      .run(j.id, j.turnId, j.sandboxId, j.harness, j.processId, j.state, now, now);
-  }
-
-  updateJob(id: string, patch: Partial<Pick<Job, 'processId' | 'state'>>): void {
-    const row = this.db.prepare('SELECT * FROM job WHERE id = ?').get(id) as Row | undefined;
-    if (!row) return;
-    this.db
-      .prepare('UPDATE job SET process_id = ?, state = ?, updated_at = ? WHERE id = ?')
-      .run(patch.processId ?? sn(row.process_id), patch.state ?? s(row.state), new Date().toISOString(), id);
-  }
-
-  listJobs(turnId: string): Job[] {
-    return (this.db.prepare('SELECT * FROM job WHERE turn_id = ? ORDER BY created_at').all(turnId) as Row[]).map((r) => ({
+  private job(r: Row): Job {
+    return {
       id: s(r.id),
+      conversationId: s(r.conversation_id),
       turnId: s(r.turn_id),
       sandboxId: s(r.sandbox_id),
+      kind: (s(r.kind) || 'qa') as Job['kind'],
+      title: s(r.title),
       harness: s(r.harness),
       processId: sn(r.process_id),
       state: s(r.state) as Job['state'],
+      background: Number(r.background) === 1,
+      headline: s(r.headline),
+      target: s(r.target),
       createdAt: s(r.created_at),
       updatedAt: s(r.updated_at),
-    }));
+    };
+  }
+
+  saveJob(j: Job): void {
+    this.db
+      .prepare(
+        `INSERT INTO job (id, conversation_id, turn_id, sandbox_id, kind, title, harness, process_id, state, background, headline, target, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET sandbox_id = excluded.sandbox_id, process_id = excluded.process_id, state = excluded.state,
+           background = excluded.background, headline = excluded.headline, target = excluded.target, updated_at = excluded.updated_at`,
+      )
+      .run(
+        j.id,
+        j.conversationId,
+        j.turnId,
+        j.sandboxId,
+        j.kind,
+        j.title,
+        j.harness,
+        j.processId,
+        j.state,
+        j.background ? 1 : 0,
+        j.headline,
+        j.target,
+        j.createdAt,
+        j.updatedAt,
+      );
+  }
+
+  listJobs(filter: { conversationId?: string; turnId?: string; limit?: number } = {}): Job[] {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (filter.conversationId) {
+      where.push('conversation_id = ?');
+      args.push(filter.conversationId);
+    }
+    if (filter.turnId) {
+      where.push('turn_id = ?');
+      args.push(filter.turnId);
+    }
+    const sql = `SELECT * FROM job ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY rowid DESC LIMIT ?`;
+    return (this.db.prepare(sql).all(...args, filter.limit ?? 50) as Row[]).map((r) => this.job(r));
+  }
+
+  /** How many browser tests of this page have finished in a conversation. */
+  countTests(conversationId: string, target: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) AS n FROM job WHERE conversation_id = ? AND kind = 'qa' AND state = 'done' AND target = ?")
+      .get(conversationId, target) as Row | undefined;
+    return Number(row?.n ?? 0);
+  }
+
+  // ---- approvals ----
+
+  private approval(r: Row): Approval {
+    return {
+      id: s(r.id),
+      conversationId: s(r.conversation_id),
+      turnId: s(r.turn_id),
+      jobId: sn(r.job_id),
+      summary: s(r.summary),
+      risk: s(r.risk),
+      state: s(r.state) as Approval['state'],
+      note: s(r.note),
+      createdAt: s(r.created_at),
+      decidedAt: sn(r.decided_at),
+    };
+  }
+
+  saveApproval(a: Approval): void {
+    this.db
+      .prepare(
+        `INSERT INTO approval (id, conversation_id, turn_id, job_id, summary, risk, state, note, created_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET state = excluded.state, note = excluded.note, decided_at = excluded.decided_at`,
+      )
+      .run(a.id, a.conversationId, a.turnId, a.jobId, a.summary, a.risk, a.state, a.note, a.createdAt, a.decidedAt);
+  }
+
+  getApproval(id: string): Approval | null {
+    const row = this.db.prepare('SELECT * FROM approval WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.approval(row) : null;
+  }
+
+  listApprovals(filter: { conversationId?: string; pending?: boolean; limit?: number } = {}): Approval[] {
+    const where: string[] = [];
+    const args: (string | number)[] = [];
+    if (filter.conversationId) {
+      where.push('conversation_id = ?');
+      args.push(filter.conversationId);
+    }
+    if (filter.pending) where.push("state = 'pending'");
+    const sql = `SELECT * FROM approval ${where.length ? `WHERE ${where.join(' AND ')}` : ''} ORDER BY rowid DESC LIMIT ?`;
+    return (this.db.prepare(sql).all(...args, filter.limit ?? 50) as Row[]).map((r) => this.approval(r));
+  }
+
+  // ---- memories ----
+
+  private memory(r: Row): Memory {
+    return {
+      id: s(r.id),
+      scope: s(r.scope),
+      content: s(r.content),
+      source: s(r.source) === 'manual' ? 'manual' : 'chat',
+      conversationId: sn(r.conversation_id),
+      createdAt: s(r.created_at),
+    };
+  }
+
+  addMemory(m: Memory): void {
+    this.db
+      .prepare('INSERT INTO memory (id, scope, content, source, conversation_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(m.id, m.scope, m.content, m.source, m.conversationId, m.createdAt);
+  }
+
+  /** Memories, newest first. With `scopes`, only those. */
+  listMemories(scopes?: string[]): Memory[] {
+    const rows = scopes
+      ? (this.db
+          .prepare(`SELECT * FROM memory WHERE scope IN (${scopes.map(() => '?').join(', ') || 'NULL'}) ORDER BY rowid DESC`)
+          .all(...scopes) as Row[])
+      : (this.db.prepare('SELECT * FROM memory ORDER BY rowid DESC').all() as Row[]);
+    return rows.map((r) => this.memory(r));
+  }
+
+  deleteMemory(id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM memory WHERE id = ?').run(id).changes) > 0;
+  }
+
+  // ---- schedules ----
+
+  private schedule(r: Row): Schedule {
+    return {
+      id: s(r.id),
+      conversationId: s(r.conversation_id),
+      title: s(r.title),
+      cron: s(r.cron),
+      timezone: s(r.timezone),
+      kind: s(r.kind) === 'task' ? 'task' : 'replay',
+      cases: json<string[]>(r.cases, []),
+      repeat: Number(r.repeat) || 1,
+      task: s(r.task),
+      enabled: Number(r.enabled) === 1,
+      nextRunAt: sn(r.next_run_at),
+      lastRunAt: sn(r.last_run_at),
+      lastStatus: sn(r.last_status) as Schedule['lastStatus'],
+      lastSummary: s(r.last_summary),
+      createdAt: s(r.created_at),
+    };
+  }
+
+  saveSchedule(x: Schedule): void {
+    this.db
+      .prepare(
+        `INSERT INTO schedule (id, conversation_id, title, cron, timezone, kind, cases, repeat, task, enabled, next_run_at, last_run_at, last_status, last_summary, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (id) DO UPDATE SET enabled = excluded.enabled, next_run_at = excluded.next_run_at, last_run_at = excluded.last_run_at,
+           last_status = excluded.last_status, last_summary = excluded.last_summary`,
+      )
+      .run(
+        x.id,
+        x.conversationId,
+        x.title,
+        x.cron,
+        x.timezone,
+        x.kind,
+        JSON.stringify(x.cases),
+        x.repeat,
+        x.task,
+        x.enabled ? 1 : 0,
+        x.nextRunAt,
+        x.lastRunAt,
+        x.lastStatus,
+        x.lastSummary,
+        x.createdAt,
+      );
+  }
+
+  getSchedule(id: string): Schedule | null {
+    const row = this.db.prepare('SELECT * FROM schedule WHERE id = ?').get(id) as Row | undefined;
+    return row ? this.schedule(row) : null;
+  }
+
+  listSchedules(conversationId?: string): Schedule[] {
+    const rows = conversationId
+      ? (this.db.prepare('SELECT * FROM schedule WHERE conversation_id = ? ORDER BY rowid').all(conversationId) as Row[])
+      : (this.db.prepare('SELECT * FROM schedule ORDER BY rowid').all() as Row[]);
+    return rows.map((r) => this.schedule(r));
+  }
+
+  deleteSchedule(id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM schedule WHERE id = ?').run(id).changes) > 0;
   }
 }

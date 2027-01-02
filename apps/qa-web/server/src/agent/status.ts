@@ -75,7 +75,8 @@ export class StatusGate {
 
   setHeadline(text: string): void {
     const clean = text.trim();
-    if (this.closed || !clean) return;
+    // A card that waits for the user keeps saying what it waits for.
+    if (this.closed || !clean || this.state.phase === 'waiting') return;
     if (clean === this.state.headline && !this.pendingHeadline) return;
     const wait = this.lastHeadlineAt + this.minHeadlineMs - this.now();
     if (wait <= 0) {
@@ -123,11 +124,11 @@ export class StatusGate {
     }
   }
 
-  wait(reason: string): void {
+  wait(reason: string, approval?: { id: string; risk: string }): void {
     if (this.closed) return;
     this.clearHeadlineTimer();
     this.state.phase = 'waiting';
-    this.state.waiting = { kind: 'takeover', reason };
+    this.state.waiting = approval ? { kind: 'approval', reason, approvalId: approval.id, risk: approval.risk } : { kind: 'takeover', reason };
     this.applyHeadline(reason);
   }
 

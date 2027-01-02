@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentStep, ConversationDetail } from '../types/agent';
+import type { AgentEvent, AgentStep, Approval, ConversationDetail, Inbox, Memory, Schedule } from '../types/agent';
 
 async function json<T>(url: string, init?: RequestInit): Promise<T> {
   const resp = await fetch(url, {
@@ -27,13 +27,53 @@ export function getConversation(id: string): Promise<ConversationDetail> {
 
 export function postMessage(
   id: string,
-  body: { content: string; harness?: string; model?: string; targetUrl?: string },
-): Promise<{ turnId: string; userMessageId: string }> {
+  body: { content: string; clientId: string; harness?: string; model?: string; targetUrl?: string },
+): Promise<{ turnId: string; userMessageId: string; interjected: boolean }> {
   return json(`/api/conversations/${enc(id)}/messages`, { method: 'POST', body: JSON.stringify(body) });
 }
 
 export async function stopTurn(turnId: string): Promise<void> {
   await json(`/api/turns/${enc(turnId)}/stop`, { method: 'POST' });
+}
+
+export async function sendToBackground(turnId: string): Promise<boolean> {
+  return (await json<{ moved: boolean }>(`/api/turns/${enc(turnId)}/background`, { method: 'POST' })).moved;
+}
+
+export function fetchInbox(): Promise<Inbox> {
+  return json<Inbox>('/api/inbox');
+}
+
+export async function decideApproval(id: string, approve: boolean, note = ''): Promise<Approval> {
+  const res = await json<{ approval: Approval }>(`/api/approvals/${enc(id)}`, {
+    method: 'POST',
+    body: JSON.stringify({ decision: approve ? 'approve' : 'deny', note }),
+  });
+  return res.approval;
+}
+
+export async function stopJob(id: string): Promise<void> {
+  await json(`/api/jobs/${enc(id)}/stop`, { method: 'POST' });
+}
+
+export async function addMemory(content: string, scope: string): Promise<Memory> {
+  return (await json<{ memory: Memory }>('/api/memory', { method: 'POST', body: JSON.stringify({ content, scope }) })).memory;
+}
+
+export async function deleteMemory(id: string): Promise<void> {
+  await json(`/api/memory/${enc(id)}`, { method: 'DELETE' });
+}
+
+export async function setScheduleEnabled(id: string, enabled: boolean): Promise<Schedule> {
+  return (await json<{ schedule: Schedule }>(`/api/schedules/${enc(id)}`, { method: 'PATCH', body: JSON.stringify({ enabled }) })).schedule;
+}
+
+export async function runSchedule(id: string): Promise<boolean> {
+  return (await json<{ started: boolean }>(`/api/schedules/${enc(id)}/run`, { method: 'POST' })).started;
+}
+
+export async function deleteSchedule(id: string): Promise<void> {
+  await json(`/api/schedules/${enc(id)}`, { method: 'DELETE' });
 }
 
 export async function fetchSteps(turnId: string): Promise<AgentStep[]> {

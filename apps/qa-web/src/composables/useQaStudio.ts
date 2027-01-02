@@ -2,6 +2,7 @@ import { computed, onMounted, ref, watch } from 'vue';
 import * as api from '../services/qaApi';
 import type { HarnessKind, HealthResponse, QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
 import { useAgentChat } from './useAgentChat';
+import { useInbox } from './useInbox';
 
 export type RightTab = 'browser' | 'report' | 'replay' | 'dev';
 
@@ -25,15 +26,20 @@ export function useQaStudio() {
   const isRefreshingReport = ref(false);
   const errorMessage = ref<string | null>(null);
 
+  const inbox = useInbox();
+
   // The chat goes to the main agent: one conversation per QA session (same id).
   const agent = useAgentChat({
+    onInbox: () => void inbox.refresh(),
     onTurnEnd: () => {
       void refreshReport();
       if (activeTab.value === 'dev') void refreshFiles();
     },
   });
   const isRunning = computed(() => agent.isRunning.value);
-  const chatError = computed(() => errorMessage.value ?? agent.error.value);
+  /** The agent is using the sandbox, or about to: in a turn or in the background. */
+  const isSandboxBusy = computed(() => isRunning.value || agent.jobs.value.length > 0);
+  const chatError = computed(() => errorMessage.value ?? agent.error.value ?? inbox.error.value);
 
   const activeSession = computed<QaSession | null>(
     () => sessions.value.find((s) => s.id === activeSessionId.value) ?? null,
@@ -85,6 +91,7 @@ export function useQaStudio() {
         syncControlsFromSession(list[0]);
         void agent.open(list[0].id);
       }
+      void inbox.refresh();
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '无法连接 QA 服务';
     } finally {
@@ -93,7 +100,9 @@ export function useQaStudio() {
   }
 
   async function selectSession(sessionId: string): Promise<void> {
-    if (isRunning.value || isReplaying.value) return;
+    // Turns and background work go on without the page; a replay from the UI does not.
+    if (isReplaying.value || sessionId === activeSessionId.value) return;
+    if (!sessions.value.some((s) => s.id === sessionId)) return;
     errorMessage.value = null;
     activeSessionId.value = sessionId;
     replay.value = null;
@@ -165,7 +174,7 @@ export function useQaStudio() {
 
   async function sendPrompt(promptText: string): Promise<void> {
     const trimmed = promptText.trim();
-    if (!trimmed || isRunning.value || isReplaying.value) return;
+    if (!trimmed) return;
     errorMessage.value = null;
 
     let session = activeSession.value;
@@ -182,7 +191,8 @@ export function useQaStudio() {
       model: selectedModel.value,
       targetUrl: targetUrlInput.value.trim(),
     });
-    if (sent) draft.value = '';
+    // The input cleared itself on send: give the text back when it did not get through.
+    draft.value = sent ? '' : trimmed;
   }
 
   async function stopRun(): Promise<void> {
@@ -234,7 +244,7 @@ export function useQaStudio() {
     strict: boolean;
   }): Promise<void> {
     const s = activeSession.value;
-    if (!s || isRunning.value || isReplaying.value) return;
+    if (!s || isSandboxBusy.value || isReplaying.value) return;
     isReplaying.value = true;
     replayOutput.value = '';
     errorMessage.value = null;
@@ -293,11 +303,17 @@ export function useQaStudio() {
     isLoadingInit,
     isCreatingSession,
     isRunning,
+    isSandboxBusy,
     isRefreshingReport,
     errorMessage,
     chatError,
     chatItems: agent.items,
+    chatJobs: agent.jobs,
+    chatApprovals: agent.looseApprovals,
+    takeoverTurnId: computed(() => agent.takeoverTurn.value?.id ?? null),
     loadSteps: agent.loadSteps,
+    sendToBackground: agent.sendToBackground,
+    inbox,
     selectSession,
     createNewSession,
     removeSession,

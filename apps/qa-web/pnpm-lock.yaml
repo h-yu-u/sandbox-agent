@@ -11,6 +11,9 @@ importers:
       '@king-design/vue':
         specifier: ^3.8.0
         version: 3.8.0(vue@3.5.47(typescript@5.8.2))
+      croner:
+        specifier: 10.0.1
+        version: 10.0.1
       vue:
         specifier: ^3.5.13
         version: 3.5.47(typescript@5.8.2)
@@ -911,6 +914,10 @@ packages:
   cosmiconfig@7.0.0:
     resolution: {integrity: sha512-pondGvTuVYDk++upghXJabWzL6Kxu6f26ljFw64Swq9v6sQPUL3EUlVDV56diOjpCayKihL6hVe8exIACU4XcA==}
     engines: {node: '>=10'}
+
+  croner@10.0.1:
+    resolution: {integrity: sha512-ixNtAJndqh173VQ4KodSdJEI6nuioBWI0V1ITNKhZZsO0pEMoDxz539T4FTTbSZ/xIOSuDnzxLVRqBVSvPNE2g==}
+    engines: {node: '>=18.0'}
 
   csstype@3.2.4:
     resolution: {integrity: sha512-PoKaoPzQapnEoqUSnHx1u6W6ku8CVEgKsnpmmzU3m1nwkidpPBQ8V/Zq2+bWNrsOKoKLwTGdbx6xF7BXP1zLVQ==}
@@ -2443,6 +2450,8 @@ snapshots:
       parse-json: 5.2.0
       path-type: 4.0.0
       yaml: 1.10.3
+
+  croner@10.0.1: {}
 
   csstype@3.2.4: {}
 

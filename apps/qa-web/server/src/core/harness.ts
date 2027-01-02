@@ -21,15 +21,18 @@ export interface ParsedHarnessChunk {
   textDelta?: string;
   finalText?: string;
   needHumanReason?: string;
+  /** What the sub-agent wants the user to approve (`agent-say --need-approval`). */
+  needApproval?: string;
   errorMessage?: string;
   /** Lines the sub-agent said with `agent-say`, in order. */
   says?: AgentSay[];
 }
 
-/** One `agent-say` call: a sentence for the user, or a request for a human. */
+/** One `agent-say` call: a sentence for the user, a request for a human, or for approval. */
 export interface AgentSay {
   text: string;
   needHuman: boolean;
+  needApproval?: boolean;
 }
 
 export function shellQuote(value: string): string {
@@ -189,13 +192,16 @@ function isAgentSay(words: string[]): boolean {
 
 function parseAgentSayWords(words: string[]): AgentSay | null {
   let needHuman = false;
+  let needApproval = false;
   const rest: string[] = [];
   for (const w of words.slice(1)) {
     if (w === '--need-human') needHuman = true;
+    else if (w === '--need-approval') needApproval = true;
     else rest.push(w);
   }
   const text = rest.join(' ').trim();
-  return text ? { text: truncate(text, 200), needHuman } : null;
+  if (!text) return null;
+  return { text: truncate(text, 200), needHuman, ...(needApproval ? { needApproval } : {}) };
 }
 
 /**
@@ -333,7 +339,10 @@ function addToolCall(out: ParsedHarnessChunk, name: string, input: unknown): voi
     const { says, rest } = extractAgentSays(rec.command);
     if (says.length) {
       out.says = [...(out.says ?? []), ...says];
-      for (const say of says) if (say.needHuman) out.needHumanReason = say.text;
+      for (const say of says) {
+        if (say.needHuman) out.needHumanReason = say.text;
+        if (say.needApproval) out.needApproval = say.text;
+      }
       if (!rest.trim()) return;
       const view = describeCommand(rest);
       out.steps.push({ kind: 'tool_call', title: view.title, detail: truncate(rec.command, 400), icon: view.icon, target: view.target });

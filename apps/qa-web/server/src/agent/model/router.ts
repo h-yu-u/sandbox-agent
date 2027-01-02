@@ -2,8 +2,9 @@
 // down, slow to start or refuses the request. Collects the streamed deltas
 // into one result: the reply text and the assembled tool calls.
 import crypto from 'node:crypto';
-import { roleChain, type ModelConfig, type RoleTarget } from './config.js';
+import { roleChain, type ModelConfig, type RoleTarget, type ToolMode } from './config.js';
 import { listProviderModels, OpenAICompatModel, type ListedModel } from './openaiCompat.js';
+import { PromptToolModel } from './promptTools.js';
 import {
   ModelError,
   type ChatModel,
@@ -38,6 +39,8 @@ export interface RoleView {
   role: ModelRole;
   provider: string;
   model: string;
+  /** How its tool calls are made right now. */
+  tools: 'native' | 'prompt';
 }
 
 export interface ProbeResult {
@@ -46,12 +49,26 @@ export interface ProbeResult {
   model: string;
   ok: boolean;
   toolCalls: boolean;
+  tools: 'native' | 'prompt';
   latencyMs: number;
   error?: string;
 }
 
+/** An endpoint saying that it, or this model, does not take tools. */
+function refusesTools(err: unknown): boolean {
+  return (
+    err instanceof ModelError &&
+    err.status !== null &&
+    [400, 404, 422, 501].includes(err.status) &&
+    /tool|function[ _-]?call/i.test(err.message) &&
+    /support|not (allowed|available|enabled|implemented)|unknown|unrecognized|unexpected|invalid|extra|不支持/i.test(err.message)
+  );
+}
+
 export class ModelRouter {
   private readonly factory: ModelFactory;
+  /** Models found not to take tools; they get the prompt protocol from then on. */
+  private readonly promptOnly = new Set<string>();
 
   constructor(
     readonly cfg: ModelConfig,
@@ -66,13 +83,21 @@ export class ModelRouter {
       });
   }
 
-  roles(): RoleView[] {
-    const out: RoleView[] = [];
+  private toolsFor(t: { provider: string; model: string; tools?: ToolMode }): 'native' | 'prompt' {
+    return t.tools === 'prompt' || (t.tools !== 'native' && this.promptOnly.has(`${t.provider}/${t.model}`)) ? 'prompt' : 'native';
+  }
+
+  private targets(): { role: ModelRole; target: RoleTarget }[] {
     const { fast, strong, fallback } = this.cfg.roles;
-    if (fast) out.push({ role: 'fast', ...fast });
-    if (strong) out.push({ role: 'strong', ...strong });
-    for (const f of fallback) out.push({ role: 'fallback', ...f });
-    return out;
+    return [
+      ...(fast ? [{ role: 'fast' as const, target: fast }] : []),
+      ...(strong ? [{ role: 'strong' as const, target: strong }] : []),
+      ...fallback.map((target) => ({ role: 'fallback' as const, target })),
+    ];
+  }
+
+  roles(): RoleView[] {
+    return this.targets().map(({ role, target }) => ({ role, provider: target.provider, model: target.model, tools: this.toolsFor(target) }));
   }
 
   /**
@@ -102,12 +127,29 @@ export class ModelRouter {
     throw new ModelError('没有可用的模型', null, false);
   }
 
+  /** One model, moving it to the prompt protocol when its endpoint refuses tools. */
   private async callOne(
     target: RoleTarget,
     req: ModelRequest,
     onText?: (text: string) => void,
   ): Promise<Omit<ModelCallResult, 'failed'>> {
-    const model = this.factory(target);
+    const mode = this.toolsFor(target);
+    try {
+      return await this.attempt(target, mode, req, onText);
+    } catch (err) {
+      if (mode === 'prompt' || !req.tools?.length || (target.tools ?? 'auto') !== 'auto' || req.signal?.aborted || !refusesTools(err)) throw err;
+      this.promptOnly.add(`${target.provider}/${target.model}`);
+      return await this.attempt(target, 'prompt', req, onText);
+    }
+  }
+
+  private async attempt(
+    target: RoleTarget,
+    mode: 'native' | 'prompt',
+    req: ModelRequest,
+    onText?: (text: string) => void,
+  ): Promise<Omit<ModelCallResult, 'failed'>> {
+    const model = mode === 'prompt' ? new PromptToolModel(this.factory(target)) : this.factory(target);
     const local = new AbortController();
     const signal = req.signal ? AbortSignal.any([req.signal, local.signal]) : local.signal;
     let timedOut: 'first' | 'total' | null = null;
@@ -200,24 +242,42 @@ export class ModelRouter {
         parameters: { type: 'object', properties: { ok: { type: 'boolean' } }, required: ['ok'] },
       },
     };
+    const ask = async (t: RoleTarget): Promise<boolean> => {
+      const res = await this.callOne(t, {
+        messages: [
+          { role: 'system', content: 'You are a connectivity check. Call the ping tool with ok=true.' },
+          { role: 'user', content: 'ping' },
+        ],
+        tools: [tool],
+        // Room for a reasoning model to think first.
+        maxTokens: 512,
+      });
+      return res.toolCalls.some((c) => c.function.name === 'ping');
+    };
     return Promise.all(
-      this.roles().map(async (r): Promise<ProbeResult> => {
+      this.targets().map(async ({ role, target }): Promise<ProbeResult> => {
+        const { provider, model } = target;
         const started = Date.now();
+        const view = (): Pick<ProbeResult, 'role' | 'provider' | 'model' | 'tools' | 'latencyMs'> => ({
+          role,
+          provider,
+          model,
+          tools: this.toolsFor(target),
+          latencyMs: Date.now() - started,
+        });
         try {
-          const res = await this.callOne(
-            { provider: r.provider, model: r.model },
-            {
-              messages: [
-                { role: 'system', content: 'You are a connectivity check. Call the ping tool with ok=true.' },
-                { role: 'user', content: 'ping' },
-              ],
-              tools: [tool],
-              maxTokens: 64,
-            },
-          );
-          return { ...r, ok: true, toolCalls: res.toolCalls.some((c) => c.function.name === 'ping'), latencyMs: Date.now() - started };
+          let toolCalls = await ask(target);
+          // Some servers drop `tools` without a word. If the prompt protocol works where native calls did not, keep it.
+          if (!toolCalls && (target.tools ?? 'auto') === 'auto' && this.toolsFor(target) === 'native') {
+            toolCalls = await ask(target);
+            if (!toolCalls && (await ask({ ...target, tools: 'prompt' }))) {
+              this.promptOnly.add(`${provider}/${model}`);
+              toolCalls = true;
+            }
+          }
+          return { ...view(), ok: true, toolCalls };
         } catch (err) {
-          return { ...r, ok: false, toolCalls: false, latencyMs: Date.now() - started, error: err instanceof Error ? err.message : String(err) };
+          return { ...view(), ok: false, toolCalls: false, error: err instanceof Error ? err.message : String(err) };
         }
       }),
     );

@@ -26,9 +26,17 @@ export interface ProviderConfig {
   includeUsage: boolean;
 }
 
+/**
+ * How a model is asked to call tools. `native`: the API's tool calls.
+ * `prompt`: described in the prompt, for models without them. `auto`: native
+ * until the endpoint refuses tools.
+ */
+export type ToolMode = 'auto' | 'native' | 'prompt';
+
 export interface RoleTarget {
   provider: string;
   model: string;
+  tools?: ToolMode;
 }
 
 export interface ModelConfig {
@@ -61,7 +69,14 @@ function parseTarget(raw: unknown, where: string): RoleTarget | null {
   if (!rec || !str(rec.provider) || !str(rec.model)) {
     throw new Error(`${where}: expected { provider, model }`);
   }
-  return { provider: str(rec.provider), model: str(rec.model) };
+  return { provider: str(rec.provider), model: str(rec.model), ...toolMode(rec.tools, where) };
+}
+
+function toolMode(raw: unknown, where: string): { tools?: ToolMode } {
+  const mode = str(raw);
+  if (!mode || mode === 'auto') return {};
+  if (mode !== 'native' && mode !== 'prompt') throw new Error(`${where}: tools must be auto, native or prompt`);
+  return { tools: mode };
 }
 
 function positiveInt(raw: unknown, fallback: number): number {
@@ -129,6 +144,7 @@ export function loadModelConfig(env: NodeJS.ProcessEnv = process.env): ModelConf
   const baseUrl = str(env.AGENT_MODEL_BASE_URL) || str(env.MAGPIE_URL) || 'http://127.0.0.1:3425';
   const apiKey = str(env.AGENT_MODEL_API_KEY) || str(env.MAGPIE_API_KEY);
   const fast = str(env.AGENT_MODEL_FAST) || DEFAULT_FAST;
+  const mode = toolMode(env.AGENT_MODEL_TOOLS, 'AGENT_MODEL_TOOLS');
   const strong = str(env.AGENT_MODEL_STRONG);
   const fallback = str(env.AGENT_MODEL_FALLBACK)
     .split(',')
@@ -145,9 +161,9 @@ export function loadModelConfig(env: NodeJS.ProcessEnv = process.env): ModelConf
       },
     ],
     roles: {
-      fast: { provider: 'default', model: fast },
-      strong: strong ? { provider: 'default', model: strong } : null,
-      fallback: fallback.map((model) => ({ provider: 'default', model })),
+      fast: { provider: 'default', model: fast, ...mode },
+      strong: strong ? { provider: 'default', model: strong, ...mode } : null,
+      fallback: fallback.map((model) => ({ provider: 'default', model, ...mode })),
     },
     firstTokenTimeoutMs: positiveInt(env.AGENT_FIRST_TOKEN_TIMEOUT_MS, 8000),
     requestTimeoutMs: positiveInt(env.AGENT_REQUEST_TIMEOUT_MS, 120_000),

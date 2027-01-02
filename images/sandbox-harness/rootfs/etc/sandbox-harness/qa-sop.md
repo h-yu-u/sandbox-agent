@@ -13,6 +13,7 @@ Use `agent-say` to put one sentence on the user's status card. It does nothing e
 - One plain Chinese sentence, under 25 characters, like a colleague would say it. No command names, element refs, selectors, exit codes or file paths.
 - Do not narrate every click, and do not say the same thing twice. Once every few steps is enough.
 - When a person must act (login, SMS code, 2FA, CAPTCHA, payment): take a screenshot, run `agent-say --need-human "<what the user should do in the live browser>"`, then stop.
+- Before you submit to a production system, send a message, spend money or delete data: run `agent-say --need-approval "<what exactly you are about to do>"` as a command of its own, then stop. It exits 10. Do not do the thing, or a variant of it, until you are told the user approved; the approval covers that one action only.
 
 ## Browser Commands
 

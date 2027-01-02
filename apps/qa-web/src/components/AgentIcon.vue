@@ -21,6 +21,10 @@ const PATHS: Record<string, string> = {
   say: 'M4 5h16v11H9l-5 4z',
   model: 'M12 3l8 4.5v9L12 21l-8-4.5v-9zM12 12l8-4.5M12 12v9M12 12L4 7.5',
   chevron: 'M9 6l6 6-6 6',
+  memory: 'M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1z',
+  clock: 'M12 3a9 9 0 1 1 0 18a9 9 0 0 1 0-18zM12 7v5l3.5 2',
+  layers: 'M12 3l9 5-9 5-9-5zM3 13l9 5 9-5',
+  shield: 'M12 3l7 3v5c0 4.6-3 8-7 10-4-2-7-5.4-7-10V6zM9 12l2 2 4-4',
 };
 
 const d = computed(() => PATHS[props.name] ?? PATHS.tool);

@@ -2,19 +2,19 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { describeCommand, extractAgentSays, parseHarnessJsonLine, shellWords } from '../src/core/harness.js';
+import { ApprovalCenter } from '../src/agent/approvals.js';
 import { EventHub } from '../src/agent/events.js';
 import { createAgentRoutes } from '../src/agent/http.js';
-import { loadPersona } from '../src/agent/index.js';
+import { MemoryBook } from '../src/agent/memory.js';
 import { loadModelConfig, parseModelConfig, roleChain, type ModelConfig } from '../src/agent/model/config.js';
 import { OpenAICompatModel } from '../src/agent/model/openaiCompat.js';
 import { ModelRouter } from '../src/agent/model/router.js';
-import { ModelError, type ChatModel, type ModelDelta, type ModelRequest } from '../src/agent/model/types.js';
-import { AgentRuntime, formatDuration } from '../src/agent/runtime.js';
+import { ModelError, type ModelDelta } from '../src/agent/model/types.js';
+import { formatDuration } from '../src/agent/runtime.js';
 import { StatusGate } from '../src/agent/status.js';
-import { AgentStore } from '../src/agent/store.js';
-import { builtinTools } from '../src/agent/tools/builtin.js';
-import { ToolRegistry } from '../src/agent/tools/registry.js';
+import { Scheduler } from '../src/agent/scheduler.js';
 import type { AgentEvent, TurnStatus } from '../src/agent/types.js';
+import { ScriptedModel, bash, cfgOf, claudeLine, say, setup, toolCall } from './agentKit.js';
 
 // ---------- harness: agent-say and step titles ----------
 
@@ -192,37 +192,6 @@ describe('OpenAI-compatible model', () => {
 
 // ---------- router fallback ----------
 
-class ScriptedModel implements ChatModel {
-  calls: ModelRequest[] = [];
-  constructor(
-    readonly provider: string,
-    readonly model: string,
-    private readonly script: (req: ModelRequest, n: number) => AsyncIterable<ModelDelta>,
-  ) {}
-  stream(req: ModelRequest): AsyncIterable<ModelDelta> {
-    this.calls.push(req);
-    return this.script(req, this.calls.length);
-  }
-}
-
-function cfgOf(fast: string, fallback: string[] = [], strong?: string): ModelConfig {
-  return {
-    providers: [{ id: 'p', baseUrl: 'http://unused/v1', apiKey: '', headers: {}, includeUsage: true }],
-    roles: {
-      fast: { provider: 'p', model: fast },
-      strong: strong ? { provider: 'p', model: strong } : null,
-      fallback: fallback.map((model) => ({ provider: 'p', model })),
-    },
-    firstTokenTimeoutMs: 50,
-    requestTimeoutMs: 2000,
-  };
-}
-
-async function* say(text: string): AsyncIterable<ModelDelta> {
-  yield { type: 'text', text };
-  yield { type: 'done', finishReason: 'stop' };
-}
-
 describe('model router', () => {
   it('moves to the fallback on a server error or a slow first token', async () => {
     const models: Record<string, ScriptedModel> = {
@@ -326,88 +295,6 @@ describe('event hub', () => {
 
 // ---------- runtime with a scripted model and a fake sandbox ----------
 
-class FakeSandbox {
-  cmds: string[] = [];
-  files: Record<string, string> = {};
-  killed: string[] = [];
-  lines: string[] = [];
-  hold = false;
-  release: (() => void) | null = null;
-  async startProcess(_sb: string, cmd: string) {
-    this.cmds.push(cmd);
-    return { id: `p${this.cmds.length}`, pid: 1, status: 'running' };
-  }
-  async followProcessLogs(_sb: string, _p: string, on: (ev: { type: 'stdout'; data: string }) => void, signal?: AbortSignal) {
-    for (const l of this.lines) {
-      on({ type: 'stdout', data: `${l}\n` });
-      await new Promise((r) => setTimeout(r, 5));
-    }
-    if (this.hold) {
-      await new Promise<void>((resolve, reject) => {
-        this.release = resolve;
-        signal?.addEventListener('abort', () => reject(new Error('aborted')));
-      });
-    }
-    return 0;
-  }
-  async killProcess(_sb: string, p: string) {
-    this.killed.push(p);
-  }
-  async deleteFile(_sb: string, p: string) {
-    delete this.files[p];
-  }
-  async readFileBytes(_sb: string, p: string) {
-    const v = this.files[p];
-    return v === undefined ? null : { bytes: Buffer.from(v), contentType: 'application/json' };
-  }
-  async listFiles() {
-    return [];
-  }
-}
-
-function claudeLine(content: unknown[]): string {
-  return JSON.stringify({ type: 'assistant', session_id: 'cc-1', message: { content } });
-}
-
-function bash(command: string) {
-  return { type: 'tool_use', name: 'Bash', input: { command } };
-}
-
-async function* toolCall(name: string, args: Record<string, unknown>): AsyncIterable<ModelDelta> {
-  const json = JSON.stringify(args);
-  yield { type: 'tool_call', index: 0, id: 'call_1', name, argsDelta: json.slice(0, 5) };
-  yield { type: 'tool_call', index: 0, argsDelta: json.slice(5) };
-  yield { type: 'done', finishReason: 'tool_calls', usage: { input: 100, output: 20 } };
-}
-
-function setup(script: (req: ModelRequest, n: number) => AsyncIterable<ModelDelta>) {
-  const store = new AgentStore(':memory:');
-  const hub = new EventHub(2000, 'e');
-  const sandbox = new FakeSandbox();
-  const running: (string | null)[] = [];
-  const model = new ScriptedModel('magpie', 'fast-m', script);
-  const router = new ModelRouter(cfgOf('fast-m'), () => model);
-  const tools = new ToolRegistry().register(
-    ...builtinTools({
-      store,
-      sandbox,
-      sandboxes: { resolve: async () => ({ sandboxId: 'sb', targetUrl: 'https://shop.test', setRunning: (p) => running.push(p) }) },
-    }),
-  );
-  const runtime = new AgentRuntime({
-    store,
-    hub,
-    models: router,
-    tools,
-    persona: loadPersona(),
-    statusOptions: { minHeadlineMs: 0, toolDelayMs: 0 },
-  });
-  store.createConversation({ id: 'qa_1', kind: 'side', title: 't', qaSessionId: 'qa_1' });
-  const events: AgentEvent[] = [];
-  hub.subscribe('qa_1', null, (e) => events.push(e));
-  return { store, hub, sandbox, running, model, runtime, events };
-}
-
 describe('agent runtime', () => {
   it('answers small talk directly: one status card, then the reply', async () => {
     const { runtime, events, store, model } = setup(() => say('在的，有什么要测的？'));
@@ -497,12 +384,11 @@ describe('agent runtime', () => {
     expect(lastStatus).toMatchObject({ phase: 'waiting', waiting: { kind: 'takeover', reason: '请在右侧浏览器完成短信验证' } });
   });
 
-  it('refuses a second message while a turn runs, and stop kills the sub-agent', async () => {
+  it('stop ends the turn and kills the sub-agent', async () => {
     const { runtime, events, sandbox } = setup(() => toolCall('run_in_sandbox', { intent: '跑一遍冒烟', kind: 'qa', task: 't' }));
     sandbox.hold = true;
     const { turnId, done } = runtime.postMessage('qa_1', '跑冒烟');
     for (let i = 0; i < 100 && !sandbox.release; i++) await new Promise((r) => setTimeout(r, 5));
-    expect(() => runtime.postMessage('qa_1', '再来')).toThrow(/还在进行中/);
     expect(runtime.stop(turnId)).toBe(true);
     await done;
     expect(sandbox.killed).toEqual(['p1']);
@@ -549,13 +435,17 @@ describe('agent routes', () => {
   });
 
   it('creates the conversation of a QA session, runs a turn and resumes the event stream', async () => {
-    const { runtime, store, hub } = setup(() => say('好的，马上看。'));
+    const { runtime, store, hub, jobs } = setup(() => say('好的，马上看。'));
     store.deleteConversation('qa_1');
     const routes = createAgentRoutes({
       runtime,
       store,
       hub,
       models: { roles: () => [], listModels: async () => [], probe: async () => [] },
+      jobs,
+      approvals: new ApprovalCenter(store),
+      memory: new MemoryBook(store),
+      scheduler: new Scheduler(store, async () => ({ status: 'done', summary: '' })),
       qaSession: (id) => (id === 'qa_9' ? ({ id: 'qa_9', title: '登录测试' } as never) : undefined),
     });
     srv = http.createServer(async (req, res) => {
