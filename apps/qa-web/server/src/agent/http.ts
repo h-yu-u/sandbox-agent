@@ -8,6 +8,8 @@
 //   POST   /api/turns/{id}/stop                stop a turn
 //   POST   /api/turns/{id}/background          move its sandbox work to the background
 //   GET    /api/turns/{id}/steps               the turn's activity log
+//   POST   /api/conversations/{id}/files?name= upload a file (the body is the file); send its id with a message
+//   GET, DELETE /api/conversations/{id}/files/{fileId}   the original; take back one that was not sent
 //   GET, POST, DELETE /api/conversations/{id}/repo   its code repository: { url, branch?, token?, username? }
 //   GET    /api/conversations/{id}/changes     what changed in the repository, with the diff
 //   GET    /api/git/connections                hosts with a saved token; DELETE /api/git/connections/{id}
@@ -20,10 +22,11 @@
 //   GET    /api/models                         roles and listed models; ?probe=1 tests each role
 import crypto from 'node:crypto';
 import type http from 'node:http';
-import { readJsonBody, sendError, sendJson } from '../http/util.js';
+import { BodyTooLarge, readBytes, readJsonBody, sendError, sendJson } from '../http/util.js';
 import type { QaSession } from '../types.js';
 import type { ApprovalCenter } from './approvals.js';
 import type { EventHub } from './events.js';
+import { MAX_FILES_PER_MESSAGE, UploadError, attachment, formatSize, type FileService } from './files/service.js';
 import type { GitConnections } from './git/connections.js';
 import type { RepoService } from './git/service.js';
 import type { JobManager } from './jobs.js';
@@ -45,6 +48,7 @@ export interface AgentRouteDeps {
   scheduler: Scheduler;
   repos: RepoService;
   connections: GitConnections;
+  files: FileService;
   /** The QA session with this id, whose conversation is created on first use. */
   qaSession?(id: string): QaSession | undefined;
   /** Saves the target URL and sub-agent settings the UI sent with a message onto the QA session. */
@@ -56,6 +60,22 @@ export type AgentRouteHandler = (req: http.IncomingMessage, res: http.ServerResp
 
 function cleanPref(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim() && v.length <= 200 ? v.trim() : undefined;
+}
+
+/** Pictures a browser can show without running anything. Every other file is a download. */
+const SHOWN: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+
+function sendFile(res: http.ServerResponse, name: string, bytes: Buffer): void {
+  const type = SHOWN[name.split('.').pop()?.toLowerCase() ?? ''];
+  res.writeHead(200, {
+    'Content-Type': type ?? 'application/octet-stream',
+    'Content-Length': bytes.length,
+    'Content-Disposition': `${type ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Cache-Control': 'private, max-age=3600',
+  });
+  res.end(bytes);
 }
 
 export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
@@ -128,10 +148,11 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       }
     }
 
-    const convMatch = /^\/api\/conversations\/([^/]+)(\/messages|\/events|\/repo|\/changes)?$/.exec(p);
+    const convMatch = /^\/api\/conversations\/([^/]+)(?:(\/messages|\/events|\/repo|\/changes|\/files)(?:\/([^/]+))?)?$/.exec(p);
     if (convMatch) {
       const id = decodeURIComponent(convMatch[1]);
       const sub = convMatch[2] ?? '';
+      const item = convMatch[3] ? decodeURIComponent(convMatch[3]) : '';
       const conv = conversation(id);
       if (!conv) {
         sendError(res, 404, `Conversation not found: ${id}`);
@@ -162,8 +183,18 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       if (sub === '/messages' && method === 'POST') {
         const body = await readJsonBody(req);
         const content = typeof body.content === 'string' ? body.content.trim() : '';
-        if (!content) {
+        const ids = Array.isArray(body.attachments) ? body.attachments.slice(0, MAX_FILES_PER_MESSAGE + 1) : [];
+        if (!content && !ids.length) {
           sendError(res, 400, 'content is required');
+          return true;
+        }
+        if (ids.length > MAX_FILES_PER_MESSAGE) {
+          sendError(res, 400, `一条消息最多带 ${MAX_FILES_PER_MESSAGE} 个文件`);
+          return true;
+        }
+        const files = ids.map((f) => (typeof f === 'string' ? deps.files.get(conv.id, f) : null));
+        if (!files.every((f) => f !== null)) {
+          sendError(res, 400, '有文件找不到了，重新传一次');
           return true;
         }
         if (content.length > 20_000) {
@@ -172,10 +203,40 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
         }
         const prefs = { harness: cleanPref(body.harness), model: cleanPref(body.model) };
         deps.onMessage?.(conv, { ...prefs, ...(typeof body.targetUrl === 'string' ? { targetUrl: body.targetUrl.trim() } : {}) });
-        const posted = runtime.postMessage(conv.id, content, prefs, cleanPref(body.clientId));
+        const posted = runtime.postMessage(conv.id, content, prefs, cleanPref(body.clientId), files.map(attachment));
         posted.done.catch((err) => console.error('[agent] turn failed:', err));
         sendJson(res, 202, { turnId: posted.turnId, userMessageId: posted.userMessageId, interjected: posted.interjected });
         return true;
+      }
+      if (sub === '/files') {
+        const file = item ? deps.files.get(conv.id, item) : null;
+        if (item && !file) {
+          sendError(res, 404, '文件找不到了');
+          return true;
+        }
+        try {
+          if (!file && method === 'POST') {
+            const bytes = await readBytes(req, deps.files.maxBytes);
+            sendJson(res, 201, { file: attachment(await deps.files.add(conv, url.searchParams.get('name') ?? '', bytes)) });
+            return true;
+          }
+          if (file && method === 'GET') {
+            const bytes = await deps.files.bytes(file);
+            if (!bytes) sendError(res, 404, '沙箱里已经没有这个文件了');
+            else sendFile(res, file.name, bytes);
+            return true;
+          }
+          if (file && method === 'DELETE') {
+            await deps.files.remove(file);
+            sendJson(res, 200, { deleted: file.id });
+            return true;
+          }
+        } catch (err) {
+          if (err instanceof BodyTooLarge) sendError(res, 413, `文件太大，最多 ${formatSize(deps.files.maxBytes)}`);
+          else if (err instanceof UploadError) sendError(res, err.status, err.message);
+          else throw err;
+          return true;
+        }
       }
       if (sub === '/repo') {
         if (method === 'GET') {

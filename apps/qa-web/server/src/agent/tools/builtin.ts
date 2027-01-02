@@ -2,6 +2,7 @@
 // recorded cases, stop background work, and switch to the strong model for
 // planning.
 import type { HarnessKind } from '../../types.js';
+import { fileBrief, type FileService } from '../files/service.js';
 import type { RepoService } from '../git/service.js';
 import type { JobHandle, JobManager } from '../jobs.js';
 import type { AgentStore } from '../store.js';
@@ -25,6 +26,8 @@ export interface BuiltinToolDeps {
   jobs: JobManager;
   /** The conversation's code repository, when there can be one. */
   repos?: Pick<RepoService, 'get' | 'changes' | 'touch'>;
+  /** What the user uploaded. */
+  files?: Pick<FileService, 'list'>;
   /** Work running longer than this moves to the background. 0: never. */
   backgroundAfterMs?: number;
 }
@@ -127,7 +130,8 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
           const conv = ctx.conversation;
           const repo = deps.repos?.get(conv.id);
           const ready = repo?.state === 'ready' && repo.sandboxId === binding.sandboxId ? repo : null;
-          const task = ready ? `${String(args.task)}\n\n${repoBrief(ready)}` : String(args.task);
+          const files = (deps.files?.list(conv.id) ?? []).filter((f) => f.messageId && f.sandboxId === binding.sandboxId);
+          const task = [String(args.task), ready ? repoBrief(ready) : '', files.length ? fileBrief(files) : ''].filter(Boolean).join('\n\n');
           const result = await subAgentWork({ store, sandbox, binding, kind, harness, model: ctx.prefs.model, task }, jobCtx, hooks);
           if (!ready || !deps.repos) return result;
           // What the sub-agent really changed, next to what it says it changed.

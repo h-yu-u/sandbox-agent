@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentStep, Approval, Changes, ConversationDetail, GitConnection, Inbox, Memory, Repo, Schedule } from '../types/agent';
+import type { AgentEvent, AgentStep, Approval, Attachment, Changes, ConversationDetail, GitConnection, Inbox, Memory, Repo, Schedule } from '../types/agent';
 
 /** What the server answered instead. */
 export class ApiError extends Error {
@@ -37,10 +37,28 @@ export function getConversation(id: string): Promise<ConversationDetail> {
 
 export function postMessage(
   id: string,
-  body: { content: string; clientId: string; harness?: string; model?: string; targetUrl?: string },
+  body: { content: string; clientId: string; attachments?: string[]; harness?: string; model?: string; targetUrl?: string },
 ): Promise<{ turnId: string; userMessageId: string; interjected: boolean }> {
   return json(`/api/conversations/${enc(id)}/messages`, { method: 'POST', body: JSON.stringify(body) });
 }
+
+/** Puts a file into the conversation's sandbox. The body is the file itself. */
+export async function uploadFile(conversationId: string, name: string, file: Blob, signal?: AbortSignal): Promise<Attachment> {
+  const res = await json<{ file: Attachment }>(`/api/conversations/${enc(conversationId)}/files?name=${enc(name)}`, {
+    method: 'POST',
+    body: file,
+    headers: { 'Content-Type': 'application/octet-stream' },
+    signal,
+  });
+  return res.file;
+}
+
+/** Takes back a file that was not sent with a message. */
+export async function removeFile(conversationId: string, fileId: string): Promise<void> {
+  await json(`/api/conversations/${enc(conversationId)}/files/${enc(fileId)}`, { method: 'DELETE' });
+}
+
+export const fileUrl = (conversationId: string, fileId: string): string => `/api/conversations/${enc(conversationId)}/files/${enc(fileId)}`;
 
 export async function stopTurn(turnId: string): Promise<void> {
   await json(`/api/turns/${enc(turnId)}/stop`, { method: 'POST' });

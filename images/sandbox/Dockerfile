@@ -92,7 +92,7 @@ RUN --mount=type=secret,id=build_ca,required=false,mode=0444 \
     apt-get install -y --no-install-recommends \
       ca-certificates curl wget gnupg git openssh-client sudo locales tzdata \
       build-essential pkg-config python3 python3-pip python3-venv python-is-python3 \
-      jq ripgrep less nano vim-tiny unzip zip xz-utils procps lsof iproute2 net-tools \
+      jq ripgrep less nano vim-tiny unzip zip xz-utils poppler-utils procps lsof iproute2 net-tools \
       supervisor xvfb x11vnc novnc websockify openbox x11-utils xdotool \
       fonts-liberation fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji \
       libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 libdrm2 \

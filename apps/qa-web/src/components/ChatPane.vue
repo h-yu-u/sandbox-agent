@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Option, Select, Sender } from '@king-design/vue';
-import type { MessageSendPayload } from '@king-design/vue';
+import type { MessageSendPayload, SenderAttachment } from '@king-design/vue';
 import type { Approval, ChatItem, Inbox, Job, Repo } from '../types/agent';
 import type { OpenRepoInput } from '../services/agentApi';
 import type { HarnessKind, ModelOption, QaSession } from '../types/qa';
 import { HARNESS_OPTIONS, QUICK_SCENARIOS } from '../utils/qaHelpers';
 import { formatElapsed } from '../utils/agentHelpers';
+import { UPLOAD_LIMIT } from '../composables/useUploads';
 import AgentIcon from './AgentIcon.vue';
+import AttachmentChips from './AttachmentChips.vue';
 import InputForm from './InputForm.vue';
 import AgentPanel from './AgentPanel.vue';
 import { LinkText } from './LinkText';
@@ -36,6 +38,11 @@ const props = defineProps<{
   model: string;
   models: ModelOption[];
   draft: string;
+  /** Files waiting in the input box. */
+  attachments: SenderAttachment[];
+  isUploading: boolean;
+  /** One of them is ready to go. */
+  hasFiles: boolean;
   isCreating: boolean;
   isRunning: boolean;
   /** Something works in the sandbox, in a turn or in the background. */
@@ -48,13 +55,14 @@ const emit = defineEmits<{
   'update:harness': [value: HarnessKind];
   'update:model': [value: string];
   'update:draft': [value: string];
+  'update:attachments': [value: SenderAttachment[]];
   'update:repoPanelOpen': [value: boolean];
   removeRepo: [];
   selectSession: [id: string];
   createSession: [];
   deleteSession: [id: string];
   syncTargetUrl: [];
-  send: [prompt: string];
+  send: [prompt: string, withFiles?: boolean];
   stop: [];
   resumeAfterTakeover: [];
   openReport: [];
@@ -76,9 +84,10 @@ const showPanel = ref(false);
 
 // The Sender shows stop or send, never both: while a turn runs it is stop
 // until the user types something, which then joins the turn.
-const showStop = computed(() => props.isRunning && !props.draft.trim());
+const showStop = computed(() => props.isRunning && !props.draft.trim() && !props.attachments.length);
+const cannotSend = computed(() => props.isUploading || (!props.draft.trim() && !props.hasFiles));
 const placeholder = computed(() =>
-  props.isRunning ? '干活时也能说话：提问、补充，或者换个方向' : '说说要做什么（Enter 发送，Shift+Enter 换行）',
+  props.isRunning ? '干活时也能说话：提问、补充，或者换个方向' : '说说要做什么，PRD、截图、表格可以直接拖进来',
 );
 
 const now = ref(Date.now());
@@ -111,9 +120,7 @@ const repoLabel = computed(() => {
 const lastKey = computed(() => props.items[props.items.length - 1]?.key ?? '');
 
 function handleMessageSend(payload: MessageSendPayload): void {
-  const text = (payload?.value ?? '').trim();
-  if (!text) return;
-  emit('send', text);
+  emit('send', (payload?.value ?? '').trim(), true);
 }
 
 function useQuickScenario(prompt: string): void {
@@ -302,7 +309,8 @@ watch(
               <div class="message-meta">
                 <span class="message-role">你</span>
               </div>
-              <div class="message-bubble">{{ m.content }}</div>
+              <AttachmentChips v-if="m.attachments.length" :conversation-id="m.conversationId" :files="m.attachments" />
+              <div v-if="m.content" class="message-bubble">{{ m.content }}</div>
             </article>
             <p v-if="!item.users.length && item.turn?.label" class="chat-notice trigger">
               <AgentIcon :name="item.turn.trigger === 'schedule' ? 'clock' : 'layers'" :size="12" />
@@ -321,14 +329,10 @@ watch(
                 @decide="(id, yes) => emit('decide', id, yes)"
                 @background="(id) => emit('background', id)"
               />
-              <div
-                v-for="m in item.extras"
-                :key="m.id"
-                class="message-bubble extra"
-                :class="m.role === 'user' ? 'mine' : 'aside'"
-              >
-                {{ m.content }}
-              </div>
+              <template v-for="m in item.extras" :key="m.id">
+                <AttachmentChips v-if="m.attachments.length" class="extra-files" :conversation-id="m.conversationId" :files="m.attachments" />
+                <div v-if="m.content" class="message-bubble extra" :class="m.role === 'user' ? 'mine' : 'aside'">{{ m.content }}</div>
+              </template>
               <div v-if="item.reply" class="message-bubble reply"><LinkText :text="item.reply" /></div>
               <div
                 v-if="item.key === lastKey && item.turn?.state === 'done' && (activeSession?.report || item.turn.suggestion)"
@@ -381,8 +385,14 @@ watch(
       <Sender
         :value="draft"
         width="100%"
-        :maxHeight="200"
-        uploadButton="none"
+        :maxHeight="attachments.length ? 300 : 200"
+        uploadButton="toolbar"
+        :buttonTooltip="{ upload: '传文件：PRD、原型图、表格、日志都行' }"
+        :attachments="attachments"
+        :uploadProps="{ autoUpload: false, limit: UPLOAD_LIMIT }"
+        :dragFile="true"
+        :pasteFile="true"
+        :sendDisabled="cannotSend && !showStop"
         :generating="showStop"
         :loading="isCreating"
         :disabled="isCreating"
@@ -390,6 +400,7 @@ watch(
         :clearOnSend="true"
         :placeholder="placeholder"
         @update:value="(val: string) => emit('update:draft', val)"
+        @update:attachments="(next: SenderAttachment[]) => emit('update:attachments', next ?? [])"
         @messageSend="handleMessageSend"
         @stopGenerate="emit('stop')"
       >

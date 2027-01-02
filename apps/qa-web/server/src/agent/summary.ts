@@ -3,6 +3,7 @@
 // only the recent ones are sent in full.
 import type { ModelRequest, ModelRole } from './model/types.js';
 import type { AgentStore } from './store.js';
+import type { AgentMessage } from './types.js';
 
 export interface SummaryLimits {
   /** Summarize when this many messages are not covered yet… */
@@ -11,6 +12,11 @@ export interface SummaryLimits {
   chars: number;
   /** How many recent messages stay in full. */
   keep: number;
+}
+
+/** A message as the model reads it: what was written, and the files that came with it. */
+export function messageText(m: Pick<AgentMessage, 'content' | 'attachments'>): string {
+  return [m.content, ...m.attachments.map((a) => `[附件] ${a.about}`)].filter((l) => l.trim()).join('\n');
 }
 
 export const DEFAULT_SUMMARY_LIMITS: SummaryLimits = { messages: 40, chars: 24_000, keep: 12 };
@@ -34,7 +40,7 @@ export async function summarizeIfLong(
   while (cut < open.length && open[cut].role !== 'user') cut += 1;
   if (cut === 0 || cut >= open.length) return false;
   const old = open.slice(0, cut);
-  const lines = old.map((m) => `${m.role === 'user' ? '用户' : '你'}：${m.content.slice(0, 4000)}`);
+  const lines = old.map((m) => `${m.role === 'user' ? '用户' : '你'}：${messageText(m).slice(0, 4000)}`);
   const res = await models.call('fast', {
     messages: [
       { role: 'system', content: SYSTEM },

@@ -12,6 +12,7 @@ import type { SessionStore } from '../services/sessionStore.js';
 import type { QaSession } from '../types.js';
 import { ApprovalCenter } from './approvals.js';
 import { EventHub } from './events.js';
+import { FileService } from './files/service.js';
 import { GitConnections } from './git/connections.js';
 import { RepoService } from './git/service.js';
 import { SecretBox } from './git/secrets.js';
@@ -27,6 +28,7 @@ import { AgentStore } from './store.js';
 import type { SandboxBinding, SandboxOps } from './subagent.js';
 import { assistantTools, formatWhen } from './tools/assistant.js';
 import { builtinTools, type SandboxResolver } from './tools/builtin.js';
+import { fileTools } from './tools/files.js';
 import { ToolRegistry, type ToolResult } from './tools/registry.js';
 import { repoTools } from './tools/repo.js';
 import { replayWork } from './tools/work.js';
@@ -73,7 +75,7 @@ export function suggestSchedule(store: AgentStore, conv: Conversation, jobs: Job
 
 export function createAgentService(opts: {
   cfg: AppConfig;
-  sandbox: SandboxOps & Pick<SandboxClient, 'createSandbox' | 'waitSandboxReady'>;
+  sandbox: SandboxOps & Pick<SandboxClient, 'createSandbox' | 'waitSandboxReady' | 'writeFile'>;
   sessions: SessionStore;
   env?: NodeJS.ProcessEnv;
   dbFile?: string;
@@ -157,6 +159,13 @@ export function createAgentService(opts: {
     onChange: (repo, conversationId) => hub.emit(conversationId, { type: 'repo', repo }),
   });
 
+  const files = new FileService({
+    store,
+    sandbox,
+    sandboxOf: async (conv) => (await resolver.resolve(conv)).sandboxId,
+    maxBytes: envMs(env.AGENT_UPLOAD_MAX_MB, 50) * 1024 * 1024,
+  });
+
   const memory = new MemoryBook(store, inboxChanged);
 
   async function runSchedule(s: Schedule): Promise<RunOutcome> {
@@ -203,7 +212,8 @@ export function createAgentService(opts: {
   const scheduler = new Scheduler(store, runSchedule, { timezone: env.AGENT_TIMEZONE, onChange: inboxChanged });
 
   const tools = new ToolRegistry().register(
-    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, repos, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
+    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, repos, files, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
+    ...fileTools({ files }),
     ...repoTools({ repos, connections }),
     ...assistantTools({ store, memory, scheduler, targetUrl }),
   );
@@ -239,6 +249,8 @@ export function createAgentService(opts: {
       } else {
         lines.push('- 没有代码仓库。用户给了仓库地址，或者要改某个仓库的代码时，用 repo_open 拉。');
       }
+      const sent = files.list(conv.id).filter((f) => f.messageId);
+      if (sent.length) lines.push(`- 用户传过的文件（用 file_read 读）：${sent.slice(-20).map((f) => f.name).join('、')}`);
       const hosts = connections.list().map((c) => (c.account ? `${c.host}（${c.account}）` : c.host));
       if (hosts.length) lines.push(`- 已经存了访问令牌的 Git 服务：${hosts.join('、')}`);
       for (const j of jobs.active(conv.id)) {
@@ -271,6 +283,7 @@ export function createAgentService(opts: {
     scheduler,
     repos,
     connections,
+    files,
     qaSession: (id) => sessions.get(id),
     onMessage(conv, prefs) {
       const session = sessionOf(conv);

@@ -5,6 +5,7 @@ import type { Changes } from '../types/agent';
 import type { HarnessKind, HealthResponse, QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
 import { useAgentChat } from './useAgentChat';
 import { useInbox } from './useInbox';
+import { useUploads } from './useUploads';
 
 export type RightTab = 'browser' | 'changes' | 'report' | 'replay' | 'dev';
 
@@ -61,6 +62,8 @@ export function useQaStudio() {
   watch(activeNeedHuman, (reason) => {
     if (reason) activeTab.value = 'browser';
   });
+
+  const uploads = useUploads(async () => (activeSession.value ?? (await createNewSession()))?.id ?? null);
 
   let changesSeq = 0;
   /** Reads what changed in the code. Quiet: a poll, which shows no spinner and no error. */
@@ -171,6 +174,7 @@ export function useQaStudio() {
     if (isReplaying.value || sessionId === activeSessionId.value) return;
     if (!sessions.value.some((s) => s.id === sessionId)) return;
     errorMessage.value = null;
+    uploads.show(activeSessionId.value, sessionId);
     activeSessionId.value = sessionId;
     replay.value = null;
     replayOutput.value = '';
@@ -201,6 +205,8 @@ export function useQaStudio() {
         model: selectedModel.value,
       });
       upsertSession(created);
+      // Files added before there was a session came here with it.
+      if (activeSessionId.value) uploads.show(activeSessionId.value, created.id);
       activeSessionId.value = created.id;
       syncControlsFromSession(created);
       activeTab.value = 'browser';
@@ -220,6 +226,7 @@ export function useQaStudio() {
       await api.deleteSession(sessionId);
       sessions.value = sessions.value.filter((s) => s.id !== sessionId);
       if (activeSessionId.value === sessionId) {
+        uploads.show(sessionId, sessions.value[0]?.id ?? null);
         activeSessionId.value = sessions.value[0]?.id ?? null;
         syncControlsFromSession(activeSession.value);
         void agent.open(activeSessionId.value);
@@ -240,16 +247,18 @@ export function useQaStudio() {
     }
   }
 
-  async function sendPrompt(promptText: string): Promise<void> {
+  /** `withFiles`: typed in the input box, so what waits there goes along. */
+  async function sendPrompt(promptText: string, withFiles = false): Promise<void> {
     const trimmed = promptText.trim();
-    if (!trimmed) return;
+    const attached = withFiles ? uploads.take() : { files: [], back: () => undefined };
+    if (!trimmed && !attached.files.length) return;
     errorMessage.value = null;
 
-    const title = trimmed.split('\n')[0].slice(0, 24);
+    const title = (trimmed.split('\n')[0] || attached.files[0].name).slice(0, 24);
     let session = activeSession.value;
     if (!session) {
       session = await createNewSession(title);
-      if (!session) return;
+      if (!session) return attached.back();
     } else if (session.title === UNNAMED) {
       session.title = title;
       void api.updateSession(session.id, { title }).catch(() => undefined);
@@ -262,9 +271,10 @@ export function useQaStudio() {
       harness: selectedHarness.value,
       model: selectedModel.value,
       targetUrl: targetUrlInput.value.trim(),
-    });
-    // The input cleared itself on send: give the text back when it did not get through.
+    }, attached.files);
+    // The input cleared itself on send: give everything back when it did not get through.
     draft.value = sent ? '' : trimmed;
+    if (!sent) attached.back();
   }
 
   async function stopRun(): Promise<void> {
@@ -402,6 +412,7 @@ export function useQaStudio() {
     repoPanelOpen,
     openRepo,
     removeRepo,
+    uploads,
     changes,
     isLoadingChanges,
     changesError,

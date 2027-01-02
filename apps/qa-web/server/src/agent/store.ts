@@ -9,6 +9,7 @@ import type {
   AgentMessage,
   AgentStep,
   Approval,
+  Attachment,
   Conversation,
   ConversationKind,
   Job,
@@ -21,6 +22,7 @@ import type {
   TurnStats,
   TurnStatus,
   TurnTrigger,
+  UploadedFile,
 } from './types.js';
 
 const SCHEMA = `
@@ -122,6 +124,13 @@ CREATE TABLE IF NOT EXISTS repo (
   conversation_id TEXT PRIMARY KEY,
   data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS file (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  message_id TEXT,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS file_conv ON file (conversation_id);
 CREATE TABLE IF NOT EXISTS git_connection (
   id TEXT PRIMARY KEY,
   host TEXT NOT NULL UNIQUE,
@@ -134,6 +143,7 @@ CREATE TABLE IF NOT EXISTS git_connection (
 const ADDED_COLUMNS: [table: string, column: string, decl: string][] = [
   ['conversation', 'summary_upto', 'INTEGER NOT NULL DEFAULT 0'],
   ['message', 'kind', "TEXT NOT NULL DEFAULT 'chat'"],
+  ['message', 'attachments', "TEXT NOT NULL DEFAULT '[]'"],
   ['turn', 'trigger_kind', "TEXT NOT NULL DEFAULT 'user'"],
   ['turn', 'label', 'TEXT'],
   ['turn', 'suggestion', 'TEXT'],
@@ -259,7 +269,7 @@ export class AgentStore {
       this.db.prepare('DELETE FROM step WHERE turn_id = ?').run(s(t.id));
       this.db.prepare('DELETE FROM job WHERE turn_id = ?').run(s(t.id));
     }
-    for (const table of ['job', 'approval', 'schedule', 'repo']) {
+    for (const table of ['job', 'approval', 'schedule', 'repo', 'file']) {
       this.db.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`).run(id);
     }
     this.db.prepare('DELETE FROM turn WHERE conversation_id = ?').run(id);
@@ -288,6 +298,24 @@ export class AgentStore {
     this.db.prepare('DELETE FROM repo WHERE conversation_id = ?').run(conversationId);
   }
 
+  // ---- files the user gave ----
+
+  addFile(f: UploadedFile): void {
+    if (!this.getConversation(f.conversationId)) return;
+    this.db.prepare('INSERT INTO file (id, conversation_id, message_id, data) VALUES (?, ?, ?, ?)').run(f.id, f.conversationId, f.messageId, JSON.stringify(f));
+  }
+
+  listFiles(conversationId: string): UploadedFile[] {
+    return (this.db.prepare('SELECT message_id, data FROM file WHERE conversation_id = ? ORDER BY rowid').all(conversationId) as Row[]).flatMap((r) => {
+      const f = json<UploadedFile | null>(r.data, null);
+      return f ? [{ ...f, messageId: sn(r.message_id) }] : [];
+    });
+  }
+
+  deleteFile(id: string): void {
+    this.db.prepare('DELETE FROM file WHERE id = ?').run(id);
+  }
+
   /** Saved Git tokens, still encrypted. */
   listGitConnections(): { connection: GitConnection; sealed: string }[] {
     return (this.db.prepare('SELECT data, token FROM git_connection ORDER BY host').all() as Row[]).flatMap((r) => {
@@ -312,8 +340,9 @@ export class AgentStore {
     // A turn can finish after its conversation was deleted: drop its messages.
     if (!this.db.prepare('SELECT 1 FROM conversation WHERE id = ?').get(m.conversationId)) return;
     this.db
-      .prepare('INSERT INTO message (id, conversation_id, turn_id, role, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(m.id, m.conversationId, m.turnId, m.role, m.kind, m.content, m.createdAt);
+      .prepare('INSERT INTO message (id, conversation_id, turn_id, role, kind, content, attachments, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(m.id, m.conversationId, m.turnId, m.role, m.kind, m.content, JSON.stringify(m.attachments), m.createdAt);
+    for (const a of m.attachments) this.db.prepare('UPDATE file SET message_id = ? WHERE id = ? AND conversation_id = ?').run(m.id, a.id, m.conversationId);
     this.db.prepare('UPDATE conversation SET updated_at = ? WHERE id = ?').run(m.createdAt, m.conversationId);
   }
 
@@ -325,6 +354,7 @@ export class AgentStore {
       role: s(r.role) === 'user' ? 'user' : 'assistant',
       kind: (s(r.kind) || 'chat') as MessageKind,
       content: s(r.content),
+      attachments: json<Attachment[]>(r.attachments, []),
       createdAt: s(r.created_at),
     };
   }

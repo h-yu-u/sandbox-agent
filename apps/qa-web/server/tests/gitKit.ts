@@ -149,6 +149,16 @@ export class LocalSandbox {
     const pid = this.procs.get(id)?.pid;
     if (pid) process.kill(-pid, 'SIGKILL');
   }
+  async writeFile(_sb: string, file: string, bytes: Buffer) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+  }
+  async readFileBytes(_sb: string, file: string) {
+    return fs.existsSync(file) ? { bytes: fs.readFileSync(file), contentType: 'application/octet-stream' } : null;
+  }
+  async deleteFile(_sb: string, file: string) {
+    fs.rmSync(file, { recursive: true });
+  }
   async runCommand(_sb: string, cmd: string, opts: { stdin?: string } = {}) {
     this.cmds.push(cmd);
     const p = spawn('bash', ['-c', cmd], { env: this.env() });

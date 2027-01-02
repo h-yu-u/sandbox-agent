@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, ref } from 'vue';
 import * as api from '../services/agentApi';
-import type { AgentEvent, AgentMessage, Approval, ChatItem, ConversationDetail, Job, Repo, TurnTrigger, TurnView } from '../types/agent';
+import type { AgentEvent, AgentMessage, Approval, Attachment, ChatItem, ConversationDetail, Job, Repo, TurnTrigger, TurnView } from '../types/agent';
 
 const isLocal = (m: AgentMessage): boolean => m.id.startsWith('local_');
 const isActive = (j: Job): boolean => j.background && (j.state === 'running' || j.state === 'queued');
@@ -267,6 +267,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
               role: 'assistant',
               kind: 'chat',
               content: t.reply.trim(),
+              attachments: [],
               createdAt: t.endedAt,
             });
           }
@@ -282,10 +283,10 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
   }
 
   /** Sends a message. While a turn runs it joins that turn. */
-  async function send(content: string, extra: { harness?: string; model?: string; targetUrl?: string } = {}): Promise<boolean> {
+  async function send(content: string, extra: { harness?: string; model?: string; targetUrl?: string } = {}, files: Attachment[] = []): Promise<boolean> {
     const id = conversationId.value;
     const text = content.trim();
-    if (!id || !text) return false;
+    if (!id || (!text && !files.length)) return false;
     error.value = null;
     const joins = runningTurnId.value;
     if (!joins) sending.value = true;
@@ -297,12 +298,13 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
       role: 'user',
       kind: joins ? 'interject' : 'chat',
       content: text,
+      attachments: files,
       createdAt: new Date().toISOString(),
     });
     // The reactive copy: changes to it re-render.
     const pending = messages.value[messages.value.length - 1];
     try {
-      const res = await api.postMessage(id, { content: text, clientId, ...extra });
+      const res = await api.postMessage(id, { content: text, clientId, ...(files.length ? { attachments: files.map((f) => f.id) } : {}), ...extra });
       if (conversationId.value !== id) return true;
       // Usually the stream brought the stored message already; if not, take it from the answer.
       if (isLocal(pending)) {

@@ -242,8 +242,20 @@ export class SandboxClient {
     }
   }
 
-  async deleteFile(sandboxId: string, relPath: string): Promise<void> {
-    const q = new URLSearchParams({ path: relPath });
+  /** Writes a file, making its folders. */
+  async writeFile(sandboxId: string, filePath: string, bytes: Buffer): Promise<void> {
+    const q = new URLSearchParams({ path: filePath });
+    const resp = await fetch(`${this.baseUrl}/v1/sandboxes/${encodeURIComponent(sandboxId)}/api/files/write?${q.toString()}`, {
+      method: 'POST',
+      headers: this.headers({ 'Content-Type': 'application/octet-stream' }),
+      body: new Uint8Array(bytes),
+      signal: AbortSignal.timeout(120_000),
+    });
+    if (!resp.ok) throw new Error(`writeFile(${filePath}) failed: ${resp.status} ${(await resp.text().catch(() => '')).slice(0, 200)}`);
+  }
+
+  async deleteFile(sandboxId: string, relPath: string, recursive = false): Promise<void> {
+    const q = new URLSearchParams({ path: relPath, ...(recursive ? { recursive: '1' } : {}) });
     await this.requestJson(
       'DELETE',
       `/v1/sandboxes/${encodeURIComponent(sandboxId)}/api/files?${q.toString()}`,

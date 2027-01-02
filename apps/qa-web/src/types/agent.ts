@@ -11,7 +11,18 @@ export interface AgentMessage {
   role: 'user' | 'assistant';
   kind: MessageKind;
   content: string;
+  attachments: Attachment[];
   createdAt: string;
+}
+
+/** A file the user sent with a message. */
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+  kind: 'pdf' | 'word' | 'excel' | 'slides' | 'html' | 'text' | 'image' | 'media' | 'archive' | 'other';
+  /** Type, size and how much text was read, in words. */
+  about: string;
 }
 
 export type TurnTrigger = 'user' | 'job' | 'schedule';

@@ -630,6 +630,10 @@ button:disabled {
   border-color: #c7d7fe;
 }
 
+.message-item.assistant .extra-files {
+  align-self: flex-end;
+}
+
 .message-item.assistant .message-bubble.extra.aside {
   background: var(--surface-subtle);
   border-color: transparent;

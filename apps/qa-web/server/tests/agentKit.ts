@@ -2,6 +2,7 @@
 // back harness output, and the whole agent wired around them.
 import { ApprovalCenter } from '../src/agent/approvals.js';
 import { EventHub } from '../src/agent/events.js';
+import { FileService, type FileSandbox } from '../src/agent/files/service.js';
 import { loadPersona } from '../src/agent/index.js';
 import { GitConnections } from '../src/agent/git/connections.js';
 import { SecretBox } from '../src/agent/git/secrets.js';
@@ -17,6 +18,7 @@ import { Scheduler } from '../src/agent/scheduler.js';
 import { AgentStore } from '../src/agent/store.js';
 import { assistantTools } from '../src/agent/tools/assistant.js';
 import { builtinTools } from '../src/agent/tools/builtin.js';
+import { fileTools } from '../src/agent/tools/files.js';
 import { ToolRegistry, type ToolResult } from '../src/agent/tools/registry.js';
 import { repoTools } from '../src/agent/tools/repo.js';
 import type { AgentEvent, Job } from '../src/agent/types.js';
@@ -88,6 +90,9 @@ export class FakeSandbox {
   async killProcess(_sb: string, p: string) {
     this.killed.push(p);
   }
+  async writeFile(_sb: string, p: string, bytes: Buffer) {
+    this.files[p] = bytes.toString();
+  }
   async deleteFile(_sb: string, p: string) {
     delete this.files[p];
   }
@@ -123,6 +128,8 @@ export interface SetupOptions {
   targetUrl?: string;
   /** Where Git commands run, when a test needs them to. */
   git?: { sandbox: GitSandbox; root: string; shm: string };
+  /** Where uploads go, when a test needs them read. */
+  uploads?: { sandbox: FileSandbox; root: string; maxBytes?: number };
   /** Another store, e.g. one reopened from disk. */
   store?: AgentStore;
 }
@@ -165,6 +172,7 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
     onChange: (repo, conversationId) => hub.emit(conversationId, { type: 'repo', repo }),
     request: async () => ({ url: 'https://git.corp/team/shop/pulls/3', number: 3 }),
   });
+  const files = new FileService({ store, sandbox, sandboxOf: async () => 'sb', ...opts.uploads });
   const memory = new MemoryBook(store);
   const scheduler = new Scheduler(store, async () => ({ status: 'done', summary: '' }), { timezone: 'Asia/Taipei' });
   const tools = new ToolRegistry().register(
@@ -175,7 +183,9 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
       sandboxes: { resolve: async () => ({ sandboxId: 'sb', targetUrl, setRunning: (p) => running.push(p) }) },
       backgroundAfterMs: opts.backgroundAfterMs,
       repos,
+      files,
     }),
+    ...fileTools({ files }),
     ...repoTools({ repos, connections }),
     ...assistantTools({ store, memory, scheduler, targetUrl: () => targetUrl }),
   );
@@ -194,7 +204,7 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
   if (!store.getConversation('qa_1')) store.createConversation({ id: 'qa_1', kind: 'side', title: 't', qaSessionId: 'qa_1' });
   const events: AgentEvent[] = [];
   hub.subscribe('qa_1', null, (e) => events.push(e));
-  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, repos, connections, backgroundDone };
+  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, repos, connections, files, backgroundDone };
 }
 
 /** Waits for something to become true, for at most a second. */

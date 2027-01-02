@@ -36,6 +36,41 @@ export interface AgentMessage {
   role: 'user' | 'assistant';
   kind: MessageKind;
   content: string;
+  /** Files the user sent with it. */
+  attachments: Attachment[];
+  createdAt: string;
+}
+
+export type FileKind = 'pdf' | 'word' | 'excel' | 'slides' | 'html' | 'text' | 'image' | 'media' | 'archive' | 'other';
+
+/** A file as its message shows it. */
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+  kind: FileKind;
+  /** What the main agent is told about it. */
+  about: string;
+}
+
+/** A file the user gave the conversation. It lives in the sandbox. */
+export interface UploadedFile {
+  id: string;
+  conversationId: string;
+  /** Null until it is sent with a message. */
+  messageId: string | null;
+  sandboxId: string;
+  name: string;
+  size: number;
+  kind: FileKind;
+  path: string;
+  /** Its text, in the sandbox too. Empty when there is none. */
+  textPath: string;
+  textChars: number;
+  /** Pictures taken out of a document. */
+  images: number;
+  /** Why it could not be read, or only in part. */
+  note: string;
   createdAt: string;
 }
 
