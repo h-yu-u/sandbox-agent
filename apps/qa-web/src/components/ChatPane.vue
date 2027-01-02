@@ -2,7 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Option, Select, Sender } from '@king-design/vue';
 import type { MessageSendPayload, SenderAttachment } from '@king-design/vue';
-import type { Approval, ChatItem, Inbox, Job, Repo, Spec } from '../types/agent';
+import type { Approval, ChatItem, Inbox, Job, Project, Repo, Spec } from '../types/agent';
 import type { OpenRepoInput } from '../services/agentApi';
 import type { HarnessKind, ModelOption, QaSession } from '../types/qa';
 import { HARNESS_OPTIONS, QUICK_SCENARIOS } from '../utils/qaHelpers';
@@ -13,6 +13,7 @@ import AttachmentChips from './AttachmentChips.vue';
 import InputForm from './InputForm.vue';
 import AgentPanel from './AgentPanel.vue';
 import { LinkText } from './LinkText';
+import ProjectPanel from './ProjectPanel.vue';
 import RepoPanel from './RepoPanel.vue';
 import TurnStatusCard from './TurnStatusCard.vue';
 
@@ -36,6 +37,10 @@ const props = defineProps<{
   spec: Spec | null;
   repoPanelOpen: boolean;
   openRepo: (input: OpenRepoInput) => Promise<string>;
+  projects: Project[];
+  /** The saved project this conversation belongs to. */
+  project: Project | null;
+  saveProject: (input: { name: string; notes: string }) => Promise<void>;
   harness: HarnessKind;
   model: string;
   models: ModelOption[];
@@ -60,6 +65,8 @@ const emit = defineEmits<{
   'update:attachments': [value: SenderAttachment[]];
   'update:repoPanelOpen': [value: boolean];
   removeRepo: [id: string];
+  useProject: [id: string];
+  removeProject: [id: string];
   selectSession: [id: string];
   createSession: [];
   deleteSession: [id: string];
@@ -284,7 +291,18 @@ watch(
       :open="openRepo"
       @remove="(id) => emit('removeRepo', id)"
       @close="emit('update:repoPanelOpen', false)"
-    />
+    >
+      <ProjectPanel
+        :projects="projects"
+        :current="project"
+        :repos="repos"
+        :target-url="targetUrl"
+        :busy="isSandboxBusy"
+        :save="saveProject"
+        @use="(id) => emit('useProject', id)"
+        @remove="(id) => emit('removeProject', id)"
+      />
+    </RepoPanel>
 
     <div v-if="errorMessage" class="alert-banner error" role="alert">
       <span>{{ errorMessage }}</span>
@@ -296,6 +314,14 @@ watch(
         <p class="empty-sub">
           改代码、测网页、查资料、处理数据都行。它在一台云端沙箱里动手，你能在右侧看着，也能随时接手。仓库和网址用得上再填。
         </p>
+        <div v-if="projects.length && !repos.length" class="project-start">
+          <p class="start-title">从项目开始</p>
+          <div class="start-row">
+            <button v-for="p in projects.slice(0, 6)" :key="p.id" type="button" class="start-chip" :disabled="isCreating" :title="p.repos.map((r) => r.path).join('、')" @click="emit('useProject', p.id)">
+              {{ p.name }}<span v-if="p.repos.length">{{ p.repos.length }} 个仓库</span>
+            </button>
+          </div>
+        </div>
         <div class="scenario-grid">
           <button
             v-for="item in QUICK_SCENARIOS"

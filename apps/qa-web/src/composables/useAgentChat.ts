@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, ref } from 'vue';
 import * as api from '../services/agentApi';
-import type { AgentEvent, AgentMessage, Approval, Attachment, ChatItem, ConversationDetail, Job, Repo, Spec, TurnTrigger, TurnView } from '../types/agent';
+import type { AgentEvent, AgentMessage, Approval, Attachment, ChatItem, ConversationDetail, Job, Project, Repo, Spec, TurnTrigger, TurnView } from '../types/agent';
 
 const isLocal = (m: AgentMessage): boolean => m.id.startsWith('local_');
 const isActive = (j: Job): boolean => j.background && (j.state === 'running' || j.state === 'queued');
@@ -10,7 +10,7 @@ const isActive = (j: Job): boolean => j.background && (j.state === 'running' || 
  * stream, and keeps one TurnView per turn (status card, activity log, reply).
  * Messages sent while a turn runs join that turn.
  */
-export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; onInbox?: () => void } = {}) {
+export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; onInbox?: () => void; onProject?: (project: Project) => void } = {}) {
   const conversationId = ref<string | null>(null);
   const messages = ref<AgentMessage[]>([]);
   const turns = ref<Record<string, TurnView>>({});
@@ -18,6 +18,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
   const approvals = ref<Approval[]>([]);
   const repos = ref<Repo[]>([]);
   const spec = ref<Spec | null>(null);
+  const project = ref<Project | null>(null);
   const runningTurnId = ref<string | null>(null);
   const sending = ref(false);
   const error = ref<string | null>(null);
@@ -89,6 +90,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     approvals.value = d.approvals;
     repos.value = d.repos;
     spec.value = d.spec;
+    project.value = d.project;
     const next: Record<string, TurnView> = {};
     for (const t of d.turns) {
       next[t.id] = {
@@ -135,6 +137,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     approvals.value = [];
     repos.value = [];
     spec.value = null;
+    project.value = null;
     runningTurnId.value = null;
     sending.value = false;
     error.value = null;
@@ -255,6 +258,10 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
       case 'spec':
         spec.value = ev.spec;
         break;
+      case 'project':
+        project.value = ev.project;
+        options.onProject?.(ev.project);
+        break;
       case 'inbox':
         options.onInbox?.();
         break;
@@ -364,6 +371,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     jobs,
     repos,
     spec,
+    project,
     looseApprovals,
     runningTurnId,
     isRunning,

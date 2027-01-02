@@ -17,6 +17,7 @@ import type {
   Job,
   Memory,
   MessageKind,
+  Project,
   Schedule,
   Spec,
   Suggestion,
@@ -129,6 +130,10 @@ CREATE TABLE IF NOT EXISTS code_repo (
   data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS code_repo_conv ON code_repo (conversation_id);
+CREATE TABLE IF NOT EXISTS project (
+  id TEXT PRIMARY KEY,
+  data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS spec (
   conversation_id TEXT PRIMARY KEY,
   data TEXT NOT NULL
@@ -151,6 +156,7 @@ CREATE TABLE IF NOT EXISTS git_connection (
 /** Columns added after the first release, so an existing agent.db keeps working. */
 const ADDED_COLUMNS: [table: string, column: string, decl: string][] = [
   ['conversation', 'summary_upto', 'INTEGER NOT NULL DEFAULT 0'],
+  ['conversation', 'project_id', 'TEXT'],
   ['message', 'kind', "TEXT NOT NULL DEFAULT 'chat'"],
   ['message', 'attachments', "TEXT NOT NULL DEFAULT '[]'"],
   ['turn', 'trigger_kind', "TEXT NOT NULL DEFAULT 'user'"],
@@ -232,6 +238,7 @@ export class AgentStore {
       summaryUpTo: Number(row.summary_upto ?? 0) || 0,
       qaSessionId: sn(row.qa_session_id),
       sandboxId: sn(row.sandbox_id),
+      projectId: sn(row.project_id),
       harnessSessions: json(row.harness_sessions, {}),
       createdAt: s(row.created_at),
       updatedAt: s(row.updated_at),
@@ -264,13 +271,13 @@ export class AgentStore {
     return (this.db.prepare('SELECT * FROM conversation ORDER BY updated_at DESC').all() as Row[]).map((r) => this.conv(r));
   }
 
-  updateConversation(id: string, patch: Partial<Pick<Conversation, 'title' | 'summary' | 'summaryUpTo' | 'sandboxId' | 'harnessSessions'>>): void {
+  updateConversation(id: string, patch: Partial<Pick<Conversation, 'title' | 'summary' | 'summaryUpTo' | 'sandboxId' | 'projectId' | 'harnessSessions'>>): void {
     const cur = this.getConversation(id);
     if (!cur) return;
     const next = { ...cur, ...patch };
     this.db
-      .prepare('UPDATE conversation SET title = ?, summary = ?, summary_upto = ?, sandbox_id = ?, harness_sessions = ?, updated_at = ? WHERE id = ?')
-      .run(next.title, next.summary, next.summaryUpTo, next.sandboxId, JSON.stringify(next.harnessSessions), new Date().toISOString(), id);
+      .prepare('UPDATE conversation SET title = ?, summary = ?, summary_upto = ?, sandbox_id = ?, project_id = ?, harness_sessions = ?, updated_at = ? WHERE id = ?')
+      .run(next.title, next.summary, next.summaryUpTo, next.sandboxId, next.projectId, JSON.stringify(next.harnessSessions), new Date().toISOString(), id);
   }
 
   deleteConversation(id: string): void {
@@ -315,6 +322,24 @@ export class AgentStore {
       if (repo) this.saveRepo({ ...repo, id: `repo_${crypto.randomBytes(6).toString('hex')}`, pushedCommit: '' });
     }
     this.db.exec('DROP TABLE repo');
+  }
+
+  // ---- projects ----
+
+  listProjects(): Project[] {
+    const rows = this.db.prepare('SELECT data FROM project').all() as Row[];
+    return rows
+      .map((r) => json<Project | null>(r.data, null))
+      .filter((p): p is Project => p !== null)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  saveProject(project: Project): void {
+    this.db.prepare('INSERT INTO project (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data').run(project.id, JSON.stringify(project));
+  }
+
+  deleteProject(id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM project WHERE id = ?').run(id).changes) > 0;
   }
 
   // ---- plans ----

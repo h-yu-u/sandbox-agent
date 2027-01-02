@@ -93,6 +93,8 @@ export function repoTools(deps: { repos: RepoService; connections: GitConnection
     async run(args, ctx) {
       let token: string | undefined;
       let said = 0;
+      // A project may still be on its way.
+      if (repos.isMoving(ctx.conversation.id)) await repos.settled(ctx.conversation.id, ctx.signal);
       for (let round = 1; ; round++) {
         const res = await repos.open(ctx.conversation, {
           url: String(args.url),

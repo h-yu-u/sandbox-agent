@@ -108,7 +108,8 @@ const NONE = '这个会话还没有代码仓库';
 const size = (c: Changes): string => `${c.files.length} 个文件（+${c.additions} −${c.deletions}）`;
 
 export class RepoService {
-  private readonly moving = new Set<string>();
+  /** Conversations whose code is on the move, and when it is over. */
+  private readonly moving = new Map<string, Promise<unknown>>();
 
   constructor(private readonly deps: RepoServiceDeps) {
     for (const r of deps.store.listRepos()) {
@@ -175,6 +176,29 @@ export class RepoService {
     return this.moving.has(conversationId);
   }
 
+  /** Resolves when nothing of it is on the move any more, or `signal` ends the wait. */
+  async settled(conversationId: string, signal?: AbortSignal): Promise<void> {
+    while (this.moving.has(conversationId) && !signal?.aborted) {
+      await Promise.race([this.moving.get(conversationId), ...(signal ? [new Promise((r) => signal.addEventListener('abort', r, { once: true }))] : [])]);
+    }
+  }
+
+  private async alone<T>(conversationId: string, work: () => Promise<T>): Promise<T> {
+    const running = work();
+    this.moving.set(
+      conversationId,
+      running.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    try {
+      return await running;
+    } finally {
+      this.moving.delete(conversationId);
+    }
+  }
+
   /** The sub-agent worked on them: tells the UI to look again. */
   touch(conversationId: string): void {
     const at = new Date().toISOString();
@@ -191,16 +215,69 @@ export class RepoService {
     if (this.moving.has(conv.id)) return { ok: false, error: '代码还在拉或者在推，稍等一下' };
     // The token is in the sandbox for a moment: nothing else may run there then.
     if (this.deps.busy(conv)) return { ok: false, error: BUSY };
-    this.moving.add(conv.id);
-    try {
-      return await this.openNow(conv, ref, branch, {
+    return this.alone(conv.id, () =>
+      this.openNow(conv, ref, branch, {
         ...input,
         token: input.token?.trim() || ref.credential?.token,
         username: input.username?.trim() || ref.credential?.username,
-      });
-    } finally {
-      this.moving.delete(conv.id);
-    }
+      }),
+    );
+  }
+
+  /** Fetches several, one after another. All are on the list from the start; one that fails does not stop the rest. */
+  async openAll(conv: Conversation, list: OpenRepo[]): Promise<OpenResult[]> {
+    const why = this.moving.has(conv.id) ? '代码还在拉或者在推，稍等一下' : this.deps.busy(conv) ? BUSY : '';
+    if (why) return list.map(() => ({ ok: false, error: why }));
+    return this.alone(conv.id, async () => {
+      const refs = list.map((x) => parseRepoUrl(x.url));
+      const sandboxId = await this.deps.sandboxOf(conv);
+      for (const [i, ref] of refs.entries()) {
+        const have = this.list(conv.id);
+        if ('error' in ref || have.length >= MAX_REPOS || have.some((r) => r.url === ref.url)) continue;
+        this.deps.store.saveRepo(this.draft(conv, sandboxId, ref, list[i].branch));
+      }
+      this.emit(conv.id);
+      const out: OpenResult[] = [];
+      for (const [i, ref] of refs.entries()) {
+        if ('error' in ref) {
+          out.push({ ok: false, error: ref.error });
+          continue;
+        }
+        try {
+          out.push(await this.openNow(conv, ref, list[i].branch || ref.branch, list[i]));
+        } catch (err) {
+          const error = err instanceof Error ? truncate(err.message, 300) : String(err);
+          const left = this.list(conv.id).find((r) => r.url === ref.url && r.state === 'cloning');
+          if (left) this.save({ ...left, state: 'error', error });
+          out.push({ ok: false, error });
+        }
+      }
+      return out;
+    });
+  }
+
+  private draft(conv: Conversation, sandboxId: string, ref: RepoRef, branch = '', id = `repo_${crypto.randomBytes(6).toString('hex')}`): Repo {
+    return {
+      id,
+      conversationId: conv.id,
+      sandboxId,
+      url: ref.url,
+      scheme: ref.scheme,
+      host: ref.host,
+      path: ref.path,
+      name: ref.name,
+      provider: this.deps.connections.find(ref.host)?.provider ?? 'other',
+      dir: '',
+      baseBranch: branch,
+      baseCommit: '',
+      state: 'cloning',
+      error: '',
+      progress: 0,
+      pushed: '',
+      pushedCommit: '',
+      request: null,
+      updatedAt: new Date().toISOString(),
+    };
   }
 
   private async openNow(conv: Conversation, ref: RepoRef, branch: string | undefined, input: OpenRepo): Promise<OpenResult> {
@@ -245,27 +322,7 @@ export class RepoService {
       }
     }
 
-    const draft: Repo = {
-      id: before?.id ?? `repo_${crypto.randomBytes(6).toString('hex')}`,
-      conversationId: conv.id,
-      sandboxId,
-      url: ref.url,
-      scheme: ref.scheme,
-      host: ref.host,
-      path: ref.path,
-      name: ref.name,
-      provider: connections.find(ref.host)?.provider ?? 'other',
-      dir: '',
-      baseBranch: branch ?? '',
-      baseCommit: '',
-      state: 'cloning',
-      error: '',
-      progress: 0,
-      pushed: '',
-      pushedCommit: '',
-      request: null,
-      updatedAt: '',
-    };
+    const draft = this.draft(conv, sandboxId, ref, branch, before?.id);
     this.save(draft);
     try {
       const place = await this.place(sandboxId, ref, new Set(mine.filter((r) => r.id !== draft.id && r.sandboxId === sandboxId).map((r) => r.dir)));
@@ -436,12 +493,7 @@ export class RepoService {
     const conv = this.deps.store.getConversation(d.repo.conversationId);
     // The answer may have taken a while: something may have started since.
     if (!conv || this.moving.has(conv.id) || this.deps.busy(conv)) return { repo: d.repo, error: BUSY };
-    this.moving.add(conv.id);
-    try {
-      return await this.deliverNow(d, signal);
-    } finally {
-      this.moving.delete(conv.id);
-    }
+    return this.alone(conv.id, () => this.deliverNow(d, signal));
   }
 
   private async deliverNow(d: Delivery, signal?: AbortSignal): Promise<Delivered> {

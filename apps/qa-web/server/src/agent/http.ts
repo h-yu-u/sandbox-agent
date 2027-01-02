@@ -14,6 +14,9 @@
 //   DELETE /api/conversations/{id}/repos/{repoId}
 //   GET    /api/conversations/{id}/changes     what changed in each repository, with the diff
 //   GET    /api/conversations/{id}/spec        the plan; POST { answers? } agrees to it and returns what to say; DELETE drops it
+//   POST   /api/conversations/{id}/project     { projectId } sets it up from a project; the code follows over the events
+//   GET, POST /api/projects                    saved sets of repositories { name, repos: [{ url, branch? }], targetUrl?, notes? }
+//   DELETE /api/projects/{id}
 //   GET    /api/git/connections                hosts with a saved token; DELETE /api/git/connections/{id}
 //   GET    /api/inbox                          approvals, background work, memories, schedules
 //   POST   /api/approvals/{id}                 { decision: approve | deny, note? }; a form takes
@@ -35,6 +38,7 @@ import type { JobManager } from './jobs.js';
 import type { MemoryBook } from './memory.js';
 import type { ModelRouter } from './model/router.js';
 import type { AgentRuntime } from './runtime.js';
+import type { ProjectBook } from './projects.js';
 import type { Scheduler } from './scheduler.js';
 import { agreedMessage, type SpecBook } from './spec.js';
 import type { AgentStore } from './store.js';
@@ -53,6 +57,7 @@ export interface AgentRouteDeps {
   connections: GitConnections;
   files: FileService;
   specs: SpecBook;
+  projects: ProjectBook;
   /** The QA session with this id, whose conversation is created on first use. */
   qaSession?(id: string): QaSession | undefined;
   /** Saves the target URL and sub-agent settings the UI sent with a message onto the QA session. */
@@ -152,7 +157,7 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       }
     }
 
-    const convMatch = /^\/api\/conversations\/([^/]+)(?:(\/messages|\/events|\/repos|\/changes|\/files|\/spec)(?:\/([^/]+))?)?$/.exec(p);
+    const convMatch = /^\/api\/conversations\/([^/]+)(?:(\/messages|\/events|\/repos|\/changes|\/files|\/spec|\/project)(?:\/([^/]+))?)?$/.exec(p);
     if (convMatch) {
       const id = decodeURIComponent(convMatch[1]);
       const sub = convMatch[2] ?? '';
@@ -173,6 +178,7 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           approvals: store.listApprovals({ conversationId: conv.id, pending: true }),
           repos: deps.repos.list(conv.id),
           spec: deps.specs.get(conv.id),
+          project: deps.projects.of(conv.id),
           lastEventId: hub.currentId(conv.id),
         });
         return true;
@@ -263,6 +269,18 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           return true;
         }
       }
+      if (sub === '/project' && !item && method === 'POST') {
+        const body = await readJsonBody(req);
+        const project = typeof body.projectId === 'string' ? deps.projects.list().find((x) => x.id === body.projectId) : undefined;
+        if (!project) {
+          sendError(res, 404, '没有这个项目，可能已经删了');
+          return true;
+        }
+        // Not waited for: a clone can take minutes, and every step of it is an event.
+        void deps.projects.apply(conv, project).opened.catch(() => undefined);
+        sendJson(res, 200, { project });
+        return true;
+      }
       if (sub === '/spec') {
         if (method === 'GET') {
           sendJson(res, 200, { spec: deps.specs.get(conv.id) });
@@ -315,6 +333,32 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
         return true;
       }
       sendError(res, 405, 'Method not allowed');
+      return true;
+    }
+
+    if (p === '/api/projects') {
+      if (method === 'GET') {
+        sendJson(res, 200, { projects: deps.projects.list() });
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = deps.projects.save({ name: body.name, repos: body.repos, targetUrl: body.targetUrl, notes: body.notes });
+        if (typeof saved === 'string') {
+          sendError(res, 422, saved);
+          return true;
+        }
+        const from = typeof body.conversationId === 'string' ? store.getConversation(body.conversationId) : null;
+        if (from) deps.projects.link(from, saved);
+        sendJson(res, 200, { project: saved });
+        return true;
+      }
+    }
+    const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(p);
+    if (projectMatch && method === 'DELETE') {
+      const id = decodeURIComponent(projectMatch[1]);
+      if (deps.projects.remove(id)) sendJson(res, 200, { deleted: id });
+      else sendError(res, 404, `Project not found: ${id}`);
       return true;
     }
 

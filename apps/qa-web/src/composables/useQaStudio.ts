@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import * as agentApi from '../services/agentApi';
 import * as api from '../services/qaApi';
-import type { RepoChanges } from '../types/agent';
+import type { Project, RepoChanges } from '../types/agent';
 import type { HarnessKind, HealthResponse, QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
 import { useAgentChat } from './useAgentChat';
 import { useInbox } from './useInbox';
@@ -42,6 +42,11 @@ export function useQaStudio() {
   // The chat goes to the main agent: one conversation per session (same id).
   const agent = useAgentChat({
     onInbox: () => void inbox.refresh(),
+    onProject: (project) => {
+      // Set on the server already. Here too, or the next message would put the old one back.
+      if (project.targetUrl) targetUrlInput.value = project.targetUrl;
+      void refreshProjects();
+    },
     onTurnEnd: () => {
       void refreshReport();
       if (activeTab.value === 'dev') void refreshFiles();
@@ -153,6 +158,52 @@ export function useQaStudio() {
     return res.note;
   }
 
+  const projects = ref<Project[]>([]);
+  async function refreshProjects(): Promise<void> {
+    projects.value = await agentApi.fetchProjects().catch(() => projects.value);
+  }
+
+  /** Sets the open conversation up from a project, or a new one when there is none. */
+  async function applyProject(id: string): Promise<void> {
+    errorMessage.value = null;
+    const session = activeSession.value ?? (await createNewSession());
+    if (!session) return;
+    try {
+      const project = await agentApi.applyProject(session.id, id);
+      if (agent.conversationId.value !== session.id) return;
+      agent.project.value = project;
+      if (project.targetUrl) {
+        session.targetUrl = project.targetUrl;
+        targetUrlInput.value = project.targetUrl;
+      }
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '项目没打开，再试一次';
+      void refreshProjects();
+    }
+  }
+
+  async function saveProject(input: { name: string; notes: string }): Promise<void> {
+    const id = agent.conversationId.value ?? undefined;
+    const saved = await agentApi.saveProject({
+      ...input,
+      targetUrl: targetUrlInput.value.trim(),
+      repos: agent.repos.value.filter((r) => r.state === 'ready').map((r) => ({ url: r.url, branch: r.baseBranch })),
+      conversationId: id,
+    });
+    if ((agent.conversationId.value ?? undefined) === id) agent.project.value = saved;
+    await refreshProjects();
+  }
+
+  async function removeProject(id: string): Promise<void> {
+    try {
+      await agentApi.deleteProject(id);
+      projects.value = projects.value.filter((p) => p.id !== id);
+      if (agent.project.value?.id === id) agent.project.value = null;
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '没删掉，再试一次';
+    }
+  }
+
   async function removeRepo(repoId: string): Promise<void> {
     const id = agent.conversationId.value;
     if (!id) return;
@@ -204,6 +255,7 @@ export function useQaStudio() {
         void agent.open(list[0].id);
       }
       void inbox.refresh();
+      void refreshProjects();
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '连不上服务';
     } finally {
@@ -458,6 +510,11 @@ export function useQaStudio() {
     repoPanelOpen,
     openRepo,
     removeRepo,
+    projects,
+    project: agent.project,
+    applyProject,
+    saveProject,
+    removeProject,
     uploads,
     changes,
     isLoadingChanges,

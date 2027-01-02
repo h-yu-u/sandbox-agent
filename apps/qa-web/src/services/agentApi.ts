@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentStep, Approval, Attachment, ConversationDetail, GitConnection, Inbox, Memory, Repo, RepoChanges, Schedule, Spec } from '../types/agent';
+import type { AgentEvent, AgentStep, Approval, Attachment, ConversationDetail, GitConnection, Inbox, Memory, Project, Repo, RepoChanges, Schedule, Spec } from '../types/agent';
 
 /** What the server answered instead. */
 export class ApiError extends Error {
@@ -102,6 +102,24 @@ export function openRepo(conversationId: string, input: OpenRepoInput): Promise<
 
 export async function removeRepo(conversationId: string, repoId: string): Promise<void> {
   await json(`/api/conversations/${enc(conversationId)}/repos/${enc(repoId)}`, { method: 'DELETE' });
+}
+
+export async function fetchProjects(): Promise<Project[]> {
+  return (await json<{ projects: Project[] }>('/api/projects')).projects;
+}
+
+/** Saves a project; one of the same name is replaced. `conversationId` becomes part of it. */
+export async function saveProject(input: { name: string; notes: string; targetUrl: string; repos: { url: string; branch: string }[]; conversationId?: string }): Promise<Project> {
+  return (await json<{ project: Project }>('/api/projects', { method: 'POST', body: JSON.stringify(input) })).project;
+}
+
+export async function deleteProject(id: string): Promise<void> {
+  await json(`/api/projects/${enc(id)}`, { method: 'DELETE' });
+}
+
+/** Sets a conversation up from a project. The repositories follow as events. */
+export async function applyProject(conversationId: string, projectId: string): Promise<Project> {
+  return (await json<{ project: Project }>(`/api/conversations/${enc(conversationId)}/project`, { method: 'POST', body: JSON.stringify({ projectId }) })).project;
 }
 
 /** Agrees to the plan. The answer holds what to say in the chat, which is what starts the work. */

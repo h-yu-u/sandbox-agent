@@ -15,6 +15,8 @@ export interface Conversation {
   qaSessionId: string | null;
   /** A sandbox the agent created for a conversation with no QA session. */
   sandboxId: string | null;
+  /** The saved project it was started from, or saved as. */
+  projectId: string | null;
   /** Sub-agent sessions, so later tasks resume with what the sub-agent already knows. */
   harnessSessions: Partial<Record<HarnessKind, string>>;
   createdAt: string;
@@ -236,6 +238,26 @@ export interface Schedule {
   createdAt: string;
 }
 
+export interface ProjectRepo {
+  url: string;
+  /** owner/repo */
+  path: string;
+  /** Where to start from. Empty is the default branch. */
+  branch: string;
+}
+
+/** A set of repositories, how to run them and where the page is, saved for the next conversation. */
+export interface Project {
+  id: string;
+  name: string;
+  repos: ProjectRepo[];
+  targetUrl: string;
+  /** How to run it, and what to know about it. In the user's words. */
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type SpecItemState = 'todo' | 'doing' | 'passed' | 'failed' | 'skipped';
 
 /** One part of the plan, with the bar it has to clear. */
@@ -301,6 +323,8 @@ export type AgentEventBody =
   | { type: 'repos'; repos: Repo[] }
   /** The plan was written, agreed to, or went on. */
   | { type: 'spec'; spec: Spec | null }
+  /** The conversation was set up from a project, or saved as one. */
+  | { type: 'project'; project: Project }
   /** Approvals, tasks, memories or schedules changed somewhere: refetch the inbox. */
   | { type: 'inbox' }
   /** Events were missed (restart, or too far behind): reload the conversation. */

@@ -205,6 +205,8 @@ onMounted(() => {
 
     <p v-if="busy" class="repo-note">Agent 正在用沙箱，等它做完再换代码。</p>
 
+    <slot />
+
     <div v-if="connections.length" class="repo-tokens">
       <h3>存了令牌的服务</h3>
       <div v-for="c in connections" :key="c.id" class="repo-token">

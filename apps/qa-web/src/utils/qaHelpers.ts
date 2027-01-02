@@ -8,6 +8,12 @@ export const HARNESS_OPTIONS: ReadonlyArray<{ value: HarnessKind; label: string 
 
 export const QUICK_SCENARIOS: ReadonlyArray<QuickScenario> = [
   {
+    id: 'build-prd',
+    label: '照 PRD 做一个功能',
+    desc: '把需求文档拖进来。先给你看方案和验收标准，你点头再动手',
+    prompt: '照这份 PRD 做：先读完需求，再看一遍现有代码，写一份方案给我确认，有不清楚的先问我。',
+  },
+  {
     id: 'fix-bug',
     label: '修一个 bug',
     desc: '先复现再改，跑过测试后把改动给你看，你点同意才提交',

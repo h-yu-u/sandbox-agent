@@ -179,6 +179,26 @@ export interface Changes {
   truncated: boolean;
 }
 
+export interface ProjectRepo {
+  url: string;
+  /** owner/repo */
+  path: string;
+  /** Where to start from. Empty is the default branch. */
+  branch: string;
+}
+
+/** A set of repositories, how to run them and where the page is, saved for the next conversation. */
+export interface Project {
+  id: string;
+  name: string;
+  repos: ProjectRepo[];
+  targetUrl: string;
+  /** How to run it, and what to know about it. In the user's words. */
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type SpecItemState = 'todo' | 'doing' | 'passed' | 'failed' | 'skipped';
 
 /** One part of the plan, with the bar it has to clear. */
@@ -285,6 +305,7 @@ export interface ConversationDetail {
   approvals: Approval[];
   repos: Repo[];
   spec: Spec | null;
+  project: Project | null;
   lastEventId: string;
 }
 
@@ -307,6 +328,7 @@ export type AgentEvent = EventBase &
     | { type: 'approval'; approval: Approval }
     | { type: 'repos'; repos: Repo[] }
     | { type: 'spec'; spec: Spec | null }
+    | { type: 'project'; project: Project }
     | { type: 'inbox' }
     | ({ type: 'status' } & TurnStatus)
     | { type: 'step'; step: AgentStep }

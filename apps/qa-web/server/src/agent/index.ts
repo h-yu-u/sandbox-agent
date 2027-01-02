@@ -23,6 +23,7 @@ import { MemoryBook } from './memory.js';
 import { loadModelConfig } from './model/config.js';
 import { ModelRouter } from './model/router.js';
 import { AgentRuntime, formatDuration } from './runtime.js';
+import { ProjectBook } from './projects.js';
 import { Scheduler, type RunOutcome } from './scheduler.js';
 import { SpecBook, specLines } from './spec.js';
 import { AgentStore } from './store.js';
@@ -31,6 +32,7 @@ import { assistantTools, formatWhen } from './tools/assistant.js';
 import { builtinTools, type SandboxResolver } from './tools/builtin.js';
 import { fileTools } from './tools/files.js';
 import { ToolRegistry, type ToolResult } from './tools/registry.js';
+import { projectTools } from './tools/project.js';
 import { repoTools } from './tools/repo.js';
 import { specTools } from './tools/spec.js';
 import { replayWork } from './tools/work.js';
@@ -174,6 +176,18 @@ export function createAgentService(opts: {
     maxBytes: envMs(env.AGENT_UPLOAD_MAX_MB, 50) * 1024 * 1024,
   });
 
+  const projects = new ProjectBook({
+    store,
+    openAll: (conv, list) => repos.openAll(conv, list),
+    setTargetUrl(conv, url) {
+      const session = sessionOf(conv);
+      if (!session || session.targetUrl === url) return;
+      session.targetUrl = url;
+      sessions.set(session);
+    },
+    onChange: (project, conversationId) => hub.emit(conversationId, { type: 'project', project }),
+  });
+
   const specs = new SpecBook(store, (spec, conversationId) => hub.emit(conversationId, { type: 'spec', spec }));
   const memory = new MemoryBook(store, inboxChanged);
 
@@ -221,10 +235,11 @@ export function createAgentService(opts: {
   const scheduler = new Scheduler(store, runSchedule, { timezone: env.AGENT_TIMEZONE, onChange: inboxChanged });
 
   const tools = new ToolRegistry().register(
-    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, repos, files, specs, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
+    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, repos, files, specs, projects, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
     ...fileTools({ files }),
     ...specTools({ specs }),
     ...repoTools({ repos, connections }),
+    ...projectTools({ projects, repos, targetUrl }),
     ...assistantTools({ store, memory, scheduler, targetUrl }),
   );
 
@@ -246,6 +261,8 @@ export function createAgentService(opts: {
       } else {
         lines.push('- 需要动手时会自动准备一个沙箱。');
       }
+      const project = projects.of(conv.id);
+      if (project) lines.push(`- 项目：${project.name}${project.notes ? `。用户写的说明：${project.notes.replace(/\s*\n\s*/g, '；').slice(0, 1200)}` : ''}`);
       const code = repos.list(conv.id);
       for (const repo of code) {
         if (repo.state === 'ready') {
@@ -259,6 +276,8 @@ export function createAgentService(opts: {
         else lines.push(`- 代码仓库 ${repo.path} 没拉下来：${repo.error}。用到它时再用 repo_open 试一次（${repo.url}）。`);
       }
       if (!code.length) lines.push('- 没有代码仓库。用户给了仓库地址，或者要改某个仓库的代码时，用 repo_open 拉。');
+      const saved = project ? [] : projects.list().slice(0, 20);
+      if (saved.length) lines.push(`- 存过的项目（用 project_open 打开）：${saved.map((p) => p.name).join('、')}`);
       const sent = files.list(conv.id).filter((f) => f.messageId);
       if (sent.length) lines.push(`- 用户传过的文件（用 file_read 读）：${sent.slice(-20).map((f) => f.name).join('、')}`);
       const spec = specs.get(conv.id);
@@ -297,6 +316,7 @@ export function createAgentService(opts: {
     connections,
     files,
     specs,
+    projects,
     qaSession: (id) => sessions.get(id),
     onMessage(conv, prefs) {
       const session = sessionOf(conv);
