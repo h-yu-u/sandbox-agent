@@ -23,16 +23,58 @@ export interface ParsedHarnessChunk {
   needHumanReason?: string;
   /** What the sub-agent wants the user to approve (`agent-say --need-approval`). */
   needApproval?: string;
+  /** What the sub-agent wants the user to fill in (`agent-say --need-input`). */
+  needInput?: InputAsk;
   errorMessage?: string;
   /** Lines the sub-agent said with `agent-say`, in order. */
   says?: AgentSay[];
 }
 
-/** One `agent-say` call: a sentence for the user, a request for a human, or for approval. */
+/** One value the user fills in on a card. */
+export interface InputField {
+  /** How the sub-agent refers to the value. */
+  name: string;
+  label: string;
+  type: 'text' | 'password' | 'code' | 'select';
+  hint?: string;
+  /** For `select`. */
+  options?: string[];
+}
+
+export interface InputAsk {
+  summary: string;
+  fields: InputField[];
+}
+
+/** One `agent-say` call: a sentence for the user, or a request for a human, for approval or for values. */
 export interface AgentSay {
   text: string;
   needHuman: boolean;
   needApproval?: boolean;
+  /** Set for `--need-input`. */
+  fields?: InputField[];
+}
+
+const MAX_FIELDS = 6;
+const FIELD_TYPES = new Set<string>(['text', 'password', 'code', 'select']);
+
+/** Reads `--field` values: "name:label:type[:hint or options]". A model may get them slightly wrong, so this fills gaps instead of failing. */
+export function parseInputFields(specs: string[], summary: string): InputField[] {
+  const out: InputField[] = [];
+  for (const spec of specs) {
+    if (out.length >= MAX_FIELDS) break;
+    const [rawName = '', rawLabel = '', rawType = '', ...rest] = spec.split(/[:：]/).map((p) => p.trim());
+    let name = /^[A-Za-z][\w-]{0,31}$/.test(rawName) ? rawName : `value${out.length + 1}`;
+    while (out.some((f) => f.name === name)) name += '_';
+    const extra = rest.join(':').trim();
+    const options = extra.split(/[,，]/).map((o) => o.trim()).filter(Boolean).slice(0, 30);
+    let type = (FIELD_TYPES.has(rawType.toLowerCase()) ? rawType.toLowerCase() : 'text') as InputField['type'];
+    if (type === 'select' && options.length === 0) type = 'text';
+    const label = truncate(rawLabel || rawName || summary, 40);
+    if (!label) continue;
+    out.push({ name, label, type, ...(type === 'select' ? { options } : extra ? { hint: truncate(extra, 60) } : {}) });
+  }
+  return out.length ? out : [{ name: 'value', label: truncate(summary, 40), type: 'text' }];
 }
 
 export function shellQuote(value: string): string {
@@ -193,15 +235,21 @@ function isAgentSay(words: string[]): boolean {
 function parseAgentSayWords(words: string[]): AgentSay | null {
   let needHuman = false;
   let needApproval = false;
+  let needInput = false;
+  const fields: string[] = [];
   const rest: string[] = [];
-  for (const w of words.slice(1)) {
+  for (let i = 1; i < words.length; i += 1) {
+    const w = words[i];
     if (w === '--need-human') needHuman = true;
     else if (w === '--need-approval') needApproval = true;
+    else if (w === '--need-input') needInput = true;
+    else if (w === '--field') fields.push(words[(i += 1)] ?? '');
+    else if (w.startsWith('--field=')) fields.push(w.slice('--field='.length));
     else rest.push(w);
   }
-  const text = rest.join(' ').trim();
+  const text = truncate(rest.join(' ').trim(), 200);
   if (!text) return null;
-  return { text: truncate(text, 200), needHuman, ...(needApproval ? { needApproval } : {}) };
+  return { text, needHuman, ...(needApproval ? { needApproval } : {}), ...(needInput ? { fields: parseInputFields(fields, text) } : {}) };
 }
 
 /**
@@ -342,6 +390,7 @@ function addToolCall(out: ParsedHarnessChunk, name: string, input: unknown): voi
       for (const say of says) {
         if (say.needHuman) out.needHumanReason = say.text;
         if (say.needApproval) out.needApproval = say.text;
+        if (say.fields) out.needInput = { summary: say.text, fields: say.fields };
       }
       if (!rest.trim()) return;
       const view = describeCommand(rest);
@@ -353,7 +402,7 @@ function addToolCall(out: ParsedHarnessChunk, name: string, input: unknown): voi
   out.steps.push({ kind: 'tool_call', title: view.title, detail: view.detail, icon: view.icon, target: view.target });
 }
 
-function truncate(s: string, maxLen: number): string {
+export function truncate(s: string, maxLen: number): string {
   return s.length <= maxLen ? s : `${s.slice(0, maxLen)}…`;
 }
 

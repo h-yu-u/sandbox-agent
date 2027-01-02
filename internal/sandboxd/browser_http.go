@@ -146,6 +146,9 @@ func (s *Server) handleBrowserType(w http.ResponseWriter, r *http.Request) {
 		Text   string `json:"text"`
 		Clear  bool   `json:"clear,omitempty"`
 		Submit bool   `json:"submit,omitempty"`
+		// Private marks a value the user typed in for this page, such as a
+		// password or an SMS code.
+		Private bool `json:"private,omitempty"`
 	}
 	if err := decodeJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err)
@@ -153,7 +156,7 @@ func (s *Server) handleBrowserType(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := browserCtx(r)
 	defer cancel()
-	if err := s.browser.Type(ctx, req.Target, req.Text, req.Clear, req.Submit); err != nil {
+	if err := s.browser.Type(ctx, req.Target, req.Text, req.Clear, req.Submit, req.Private); err != nil {
 		writeError(w, http.StatusBadRequest, err)
 		return
 	}

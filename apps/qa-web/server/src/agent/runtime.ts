@@ -8,6 +8,7 @@
 // the turn's inbox for the next model call, a change of direction stops the
 // tool that is running.
 import crypto from 'node:crypto';
+import type { InputField } from '../core/harness.js';
 import { ApprovalCenter } from './approvals.js';
 import { EventHub } from './events.js';
 import { quickIntent, readInterjection } from './interject.js';
@@ -240,8 +241,14 @@ export class AgentRuntime {
     this.lastPrefs.set(conversationId, prefs);
     const running = this.liveIn(conversationId);
     if (running) {
-      const message = this.addMessage(running.id, conversationId, 'user', 'interject', content);
+      // The code the card asks for, typed into the chat instead: it fills in the form, and is not kept.
+      const code = this.codeField(running, content);
+      const message = this.addMessage(running.id, conversationId, 'user', 'interject', code ? `${code.label} ••••••` : content);
       this.deps.hub.emit(conversationId, { type: 'message', message, ...(clientId ? { clientId } : {}) });
+      if (code && running.approvalId) {
+        this.deps.approvals.fill(running.approvalId, { [code.name]: content.trim() });
+        return { turnId: running.id, userMessageId: message.id, interjected: true, done: Promise.resolve() };
+      }
       running.gate.setHeadline('收到你的补充');
       const done = running.reading.then(() => this.interject(running, conv, message)).catch((err) => console.error('[agent] interjection failed:', err));
       running.reading = done;
@@ -259,6 +266,13 @@ export class AgentRuntime {
       clientId,
     });
     return { turnId, userMessageId: message.id, interjected: false, done };
+  }
+
+  /** The card's only field, when it is a code and the message is just that code. */
+  private codeField(lt: LiveTurn, text: string): InputField | null {
+    const ask = lt.approvalId && this.deps.approvals.isWaiting(lt.approvalId) ? this.deps.store.getApproval(lt.approvalId) : null;
+    const [field, ...more] = ask?.fields ?? [];
+    return field?.type === 'code' && more.length === 0 && /^\s*\d{4,8}\s*$/.test(text) ? field : null;
   }
 
   /** Starts a turn nobody typed, after the running one when there is one. */
@@ -413,9 +427,12 @@ export class AgentRuntime {
       hub.emit(conv.id, { type: 'message', message: this.addMessage(lt.id, conv.id, 'assistant', 'aside', text) });
     };
     const quick = quickIntent(message.content);
+    const asked = lt.approvalId && approvals.isWaiting(lt.approvalId) ? store.getApproval(lt.approvalId) : null;
     // A plain yes or no answers the approval on the card. Anything longer never counts as a yes.
-    if (lt.approvalId && approvals.isWaiting(lt.approvalId) && (quick === 'yes' || quick === 'no')) {
-      approvals.decide(lt.approvalId, quick === 'yes');
+    if (asked && (quick === 'yes' || quick === 'no')) {
+      // A form takes a no (skip it), but a yes fills in nothing.
+      if (asked.kind === 'input' && quick === 'yes') aside('在上面的卡片里填好，点“填好了”就行。不想填可以点跳过。');
+      else approvals.decide(asked.id, quick === 'yes');
       return;
     }
     const verdict =
@@ -427,7 +444,7 @@ export class AgentRuntime {
             elapsed: formatDuration(lt.gate.snapshot.elapsedMs),
             steps: store.listSteps(lt.id),
             text: message.content,
-            pendingApproval: lt.approvalId ? (store.getApproval(lt.approvalId)?.summary ?? undefined) : undefined,
+            waitingFor: asked ? `${asked.kind === 'input' ? '正在等用户在卡片里填写' : '正在等用户同意'}：${asked.summary}` : undefined,
           });
     switch (verdict.kind) {
       case 'question':
@@ -802,15 +819,48 @@ export class AgentRuntime {
           lt.approvalId = approval.id;
           gate.wait(approval.summary, approval);
         }
-        const a = await settled;
+        const { approval: a } = await settled;
         const approved = a.state === 'approved';
-        const words = { approved: '你同意了', denied: '你拒绝了', expired: '没人回应，先不做', cancelled: '请求取消了', pending: '' }[a.state];
+        const words = { approved: '你同意了', denied: '你拒绝了', expired: '没人回应，先不做', cancelled: '请求取消了', manual: '', pending: '' }[a.state];
         this.finishStep(lt, asked, approved, a.note ? `${words}：${a.note}` : words);
         if (attached) {
           lt.approvalId = null;
           gate.setPhase(phase === 'waiting' ? 'tool' : phase, approved ? '你同意了，接着做' : words);
         }
         return { approved, state: a.state, note: a.note };
+      },
+      askInput: async (req) => {
+        const { approval, settled } = this.deps.approvals.request({
+          conversationId: conv.id,
+          turnId: lt.id,
+          jobId: req.jobId ?? null,
+          summary: truncate(req.summary.trim(), 300),
+          fields: req.fields,
+          purpose: req.purpose,
+          signal: req.signal ?? signal,
+        });
+        const asked = this.addStep(lt, { kind: 'approval', label: `请你填写：${approval.summary}`, parentId: step.id });
+        if (attached) {
+          lt.approvalId = approval.id;
+          gate.wait(approval.summary, approval);
+        }
+        const { approval: a, values } = await settled;
+        const labels = a.fields.map((f) => f.label).join('、');
+        const forPage = a.purpose === 'page';
+        const words = {
+          approved: `你填好了：${labels}`,
+          denied: forPage ? '你跳过了，先测别的' : '你跳过了',
+          manual: '你在浏览器里处理',
+          expired: forPage ? '没人回应，先测别的' : '没人回应',
+          cancelled: '请求取消了',
+          pending: '',
+        }[a.state];
+        this.finishStep(lt, asked, a.state === 'approved' || a.state === 'manual', words);
+        if (attached) {
+          lt.approvalId = null;
+          if (a.state !== 'manual') gate.setPhase(forPage ? 'subagent' : 'tool', a.state !== 'approved' ? words : forPage ? '收到，正在填进页面' : '收到，正在试这个令牌');
+        }
+        return { state: a.state, values };
       },
       detach: () => {
         attached = false;

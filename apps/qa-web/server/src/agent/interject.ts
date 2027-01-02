@@ -14,7 +14,7 @@ export interface Verdict {
 const TAIL = '[吧了啊呀。.!！~～\\s]*';
 const STOP = new RegExp(`^(停|停下|停止|停一下|先停|先停下|别做了|别测了|别跑了|不用了|取消|stop)${TAIL}$`, 'i');
 const YES = new RegExp(`^(同意|批准|可以|可以的|行|好|好的|没问题|确认|ok|yes)${TAIL}$`, 'i');
-const NO = new RegExp(`^(拒绝|不同意|不批准|不行|不可以|不要|别|no)${TAIL}$`, 'i');
+const NO = new RegExp(`^(拒绝|不同意|不批准|不行|不可以|不要|别|(先)?跳过|(先)?不填|no)${TAIL}$`, 'i');
 
 /** Messages that need no model to read. Approval words only count as an answer while an approval waits. */
 export function quickIntent(text: string): 'stop' | 'yes' | 'no' | null {
@@ -44,7 +44,8 @@ export interface InterjectContext {
   elapsed: string;
   steps: AgentStep[];
   text: string;
-  pendingApproval?: string;
+  /** What the card is waiting for the user to do. */
+  waitingFor?: string;
 }
 
 function activity(ctx: InterjectContext): string {
@@ -59,7 +60,7 @@ function activity(ctx: InterjectContext): string {
   return [
     `手上的活：${ctx.request.slice(0, 800)}`,
     `现在：${ctx.headline}，已经 ${ctx.elapsed}`,
-    ...(ctx.pendingApproval ? [`正在等用户同意：${ctx.pendingApproval}`] : []),
+    ...(ctx.waitingFor ? [ctx.waitingFor] : []),
     `活动记录：\n${lines.join('\n') || '- 刚开始'}`,
     `用户刚发来：${ctx.text.slice(0, 2000)}`,
   ].join('\n\n');

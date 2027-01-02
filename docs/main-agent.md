@@ -1,10 +1,10 @@
 # 主 Agent
 
-QA Studio（`apps/qa-web`）的对话由一个主 Agent 负责。用户只和它说话：闲聊、解释、追问报告它自己回答；需要动手时，它把任务交给沙箱里的子 Agent（Claude Code、Codex、OpenCode），再用自己的话转述结果。
+工作台（`apps/qa-web`）的对话由一个主 Agent 负责。改代码、测网页、查资料、处理数据都可以交给它，仓库和目标网址用得上再填。用户只和它说话：闲聊、解释、追问结果它自己回答；需要动手时，它把任务交给沙箱里的子 Agent（Claude Code、Codex、OpenCode），再用自己的话转述结果。
 
 每一轮对话只有一条状态消息，内容原地更新：现在在做什么（标题）、哪个工具在干活（工具条）、第几步、用了多久。结束后它收成一行摘要，正式回复出现在下面。点开它可以看到这一轮完整的活动记录，子 Agent 的步骤缩进在对应任务下面。
 
-代码在 `apps/qa-web/server/src/agent/`，和 BFF 跑在同一个进程里。它只依赖沙箱客户端、harness 解析和 QA 会话存储，以后可以整体拆成独立服务。
+代码在 `apps/qa-web/server/src/agent/`，和 BFF 跑在同一个进程里。它只依赖沙箱客户端、harness 解析和会话存储，以后可以整体拆成独立服务。
 
 ## 模型接入
 
@@ -28,6 +28,7 @@ QA Studio（`apps/qa-web`）的对话由一个主 Agent 负责。用户只和它
 | `AGENT_FIRST_TOKEN_TIMEOUT_MS` | `8000` | |
 | `AGENT_REQUEST_TIMEOUT_MS` | `120000` | |
 | `AGENT_TURN_TOKEN_BUDGET` | `400000` | 一轮最多用多少 token，到了就收尾回复；`0` 不限 |
+| `AGENT_SECRET_KEY` | 空 | 加密 Git 访问令牌用的口令。不填就在数据目录里生成一个密钥文件，见[代码仓库](#代码仓库) |
 | `AGENT_PROBE_ON_START` | `1` | 启动时测一遍每个角色的模型，结果写进日志；`0` 关掉 |
 
 要接多个提供方，用 `AGENT_MODELS_FILE` 指向一个 YAML（或 JSON）文件：
@@ -52,13 +53,16 @@ first_token_timeout_ms: 8000
 
 有的模型或网关不支持工具调用。`tools` 有三种取值：`native` 用接口自带的工具调用；`prompt` 把工具说明写进提示词，让模型按约定的 JSON 格式回复；`auto`（默认）先用 `native`，接口拒绝工具，或启动探测发现工具被悄悄丢掉时，改用 `prompt`。
 
-子 Agent 不受影响：沙箱里的 harness 仍按 `sync-magpie-config` 生成的配置走 Magpie。QA Studio 输入框下的「高级设置」选的是派活时用哪个子 Agent 和哪个模型。
+子 Agent 不受影响：沙箱里的 harness 仍按 `sync-magpie-config` 生成的配置走 Magpie。输入框下的「高级设置」选的是派活时用哪个子 Agent 和哪个模型，对所有种类的活都生效，默认 Claude Code。
 
 ## 工具
 
 | 工具 | 作用 |
 | --- | --- |
-| `run_in_sandbox` | 把任务交给子 Agent：`kind=qa` 在实时浏览器里测试，`kind=code` 改代码、跑测试。子 Agent 的会话会保留，下一次派活接着用。`background: true` 放到后台跑 |
+| `run_in_sandbox` | 把任务交给子 Agent：`kind=qa` 在实时浏览器里测试，`kind=code` 看代码、改代码、跑测试，`kind=task` 是其它要动手的事，比如查资料、处理数据、写脚本。子 Agent 的会话会保留，下一次派活接着用。`background: true` 放到后台跑 |
+| `repo_open` | 把代码仓库拉到沙箱，或者更新到最新 |
+| `repo_changes` | 看仓库里改了什么 |
+| `repo_deliver` | 用户同意后，提交、推分支、开 PR |
 | `report_read` | 读沙箱里最近一次 `report.json` |
 | `replay_run` | 回放录好的用例，见 [replay.md](replay.md) |
 | `job_stop` | 停掉一个后台任务 |
@@ -74,8 +78,8 @@ first_token_timeout_ms: 8000
 沙箱镜像里有一个 `agent-say` 命令，它本身什么都不做，BFF 从 harness 的工具调用里认出它：
 
 - `agent-say "登录页打开了，先试空密码"`：更新状态消息的标题。
-- `agent-say --need-human "请在右侧浏览器完成短信验证"`：状态消息变成“等你处理”，出现“我已完成”按钮。它取代了原来的 `[NEED_HUMAN]` 标记，旧标记仍然能识别。
-
+- `agent-say --need-input "填一下短信验证码" --field "code:短信验证码:code"`：请用户在卡片里填写，见[填写卡片](#填写卡片)。命令以 10 退出。
+- `agent-say --need-human "请在右侧浏览器拖一下滑块"`：状态消息变成“等你处理”，出现“我已完成”按钮。它取代了原来的 `[NEED_HUMAN]` 标记，旧标记仍然能识别。
 - `agent-say --need-approval "在生产环境提交一笔 1 元的测试订单"`：请用户同意，见[审批](#审批)。命令以 10 退出，后面用 `&&` 接着的命令不会执行。
 
 什么时候说、怎么说写在 `qa-sop.md` 的 “Talking to the User” 里，每次派活时任务描述末尾也会重复两句要点。子 Agent 超过 20 秒没说话时，标题换成它最近一次工具调用的描述。
@@ -89,7 +93,7 @@ first_token_timeout_ms: 8000
 - 换方向（“别测登录了，去看支付”）：停掉手上的工具，按新要求做。
 - 停下：结束这一轮，连同子 Agent。
 
-明确的“停”“同意”“不行”直接按字面处理，其余的由 `fast` 模型判断。消息到的时候这一轮刚好收尾，就自动开下一轮处理它。
+明确的“停”“同意”“不行”“跳过”直接按字面处理，其余的由 `fast` 模型判断。消息到的时候这一轮刚好收尾，就自动开下一轮处理它。
 
 ## 审批
 
@@ -98,6 +102,76 @@ first_token_timeout_ms: 8000
 子 Agent 提出审批后必须停下。它如果继续调用工具，或 15 秒内没有退出，会被直接结束。用户同意后，用原来的会话接着做。
 
 要注意，审批靠子 Agent 按 `qa-sop.md` 的规则主动提出，沙箱不会拦截它没有提出的操作。测试生产环境时，仍然应该给它权限受限的账号。
+
+## 填写卡片
+
+页面要账号、密码、短信验证码这类只有用户知道的内容时，用户不用去右侧浏览器里填。子 Agent 用 `agent-say --need-input` 提出要填什么，状态消息里出现一张表单，用户填完后由子 Agent 写进页面。后台任务的表单显示在输入框上方，也能在助手面板里填。
+
+每个 `--field` 是一项，格式是 `名字:标签:类型[:提示]`，最多 6 项：
+
+| 类型 | 说明 |
+| --- | --- |
+| `text` | 普通文字，比如账号、地址 |
+| `password` | 输入时不显示内容 |
+| `code` | 短信或动态验证码，手机上弹数字键盘 |
+| `select` | 下拉选择，最后一段写选项，用逗号隔开：`city:城市:select:上海,北京` |
+
+用户有三种选择：
+
+- **填好了，继续**：子 Agent 用原来的会话接着做。页面说填错了，它会再出一张新的表单。
+- **我去浏览器里弄**：变成原来的人工接管，弄好后点“我已完成”。
+- **跳过**：不填，子 Agent 把不依赖它的部分测完，在报告里写明哪些没测。
+
+30 分钟没人回应时，按跳过处理。只要一个验证码时，也可以直接在聊天里发那串数字，聊天记录里只留“短信验证码 ••••••”。滑块、扫码、付款确认要在页面上操作，仍然走人工接管。
+
+填的内容按下面的路径走：
+
+1. 浏览器把内容提交给 BFF。BFF 只在内存里转手，不写数据库、日志、活动记录，也不放进任何提示词。
+2. BFF 通过标准输入写到沙箱的 `/dev/shm/agent-input/values.json`。这个文件只在内存里，沙箱里只有运行子 Agent 的那个系统用户能读，这次任务结束就删。
+3. 子 Agent 用 `qa-browser type --ref e5 --input code --clear` 输入。命令里只有名字，输出里没有内容。
+
+有两个限制要知道：
+
+- 系统不会把内容交给模型，但没有从技术上挡住它。填进普通输入框以后，子 Agent 读取页面结构或截图时能看到内容，密码框里的只显示圆点。它如果不守规则，也能用脚本或命令去读。所以请只填测试账号。
+- 录制用例时不能输入这些内容，因为用例文件会保存输入的文字。要先登录，再开始录制。
+
+这个功能要求沙箱镜像里有新的 `agent-say` 和 `qa-browser`，更新代码后需要重新构建镜像：`make image harness-image`。
+
+## 代码仓库
+
+点输入框上方的“代码仓库”填地址，或者直接把地址发给 Agent。只认 HTTPS 地址和访问令牌，不绑定某一家 Git 服务。`git@主机:组/仓库`、`ssh://…` 和网页链接会自动换成 HTTPS 地址，`组/仓库` 当作 GitHub 上的。一个对话一个仓库，拉到 `/workspace/code/<仓库名>`。
+
+| Git 服务 | 拉代码和推送 | 自动开 PR |
+| --- | --- | --- |
+| GitHub（含企业版）、GitLab（含自建）、Gitee、GitCode、Gitea | 支持 | 支持 |
+| 其它走 HTTP(S) 的 Git 服务 | 支持 | 不支持，推完给出服务端返回的链接 |
+
+自建的服务按接口的应答判断是哪一种。
+
+### 访问令牌
+
+公开仓库不用令牌。服务端要求登录时，聊天里出现一张填写卡片，仓库面板里也会出现输入框。每个主机存一个令牌，能拉下来才保存，以后这个主机上的仓库都用它。令牌要有读写代码和开 PR 的权限：GitLab 是 `api`（只拉代码 `read_repository` 就够），GitHub 的细粒度令牌是 Contents 和 Pull requests 的读写。
+
+- 保存：用 AES-256-GCM 加密后存在 `agent.db`。密钥来自 `AGENT_SECRET_KEY`，没配时用 `QA_DATA_DIR/secret.key`（第一次用时生成，只有运行 BFF 的用户能读）。换了密钥，存过的令牌就要重新填。
+- 使用：只发给它所属的主机，不跟随跳转。为 `https://` 填的令牌不会用在同一主机的 `http://` 地址上；内网只有 `http://` 时也能用，但令牌是明文传输的。接口不会返回它，日志、活动记录、提示词里也没有，模型和子 Agent 都拿不到。
+- 进沙箱：拉代码和推送在沙箱里执行，令牌经标准输入写到 `/dev/shm` 里的一个临时文件，命令一开始就读走并删掉。这类命令在一个临时的空仓库里运行，不执行工作目录里的 Git 钩子，也不理会那里改过的 Git 配置。沙箱里还有别的活在跑时，不会开始。
+
+子 Agent 在沙箱里有 `sudo`，它留下的后台进程理论上能在这几秒里读到令牌。所以请用只对这个仓库有权限、会过期的令牌，不要用管理员的。
+
+### 看改动和提交
+
+右侧“改动”列出和起点相比的所有差异，包括子 Agent 自己提交过的、还没提交的和新建的文件。子 Agent 说改了什么，以这里为准。
+
+提交时 `repo_deliver` 先在沙箱里提交到一个工作分支（默认 `agent/<标题>-<月日-时分>`），再弹审批卡片，写明推多少改动、推到哪个分支。用户同意后才推送，推的就是卡片上的那次提交。它不推起点分支，也不强推。再次提交会更新同一个分支和 PR；原来的 PR 已经合并或关闭时，开一个新的。
+
+提交的作者是令牌所属的账号；服务端不提供时用 `Sandbox Agent <agent@sandbox.local>`。
+
+### 限制
+
+- 不支持 SSH 密钥。
+- 不处理 Git LFS 的上传。子模块要自己有权限才能拉。
+- “拉最新代码”只在没有本地改动时快进，有改动时只提示落后多少，不自动合并。
+- 平台模式下的凭据注入（见 [security.md](security.md)）可以让令牌完全不进沙箱，这里还没有接。
 
 ## 后台任务
 
@@ -144,7 +218,11 @@ first_token_timeout_ms: 8000
 | POST | `/api/turns/{id}/background` | 把这一轮的活转到后台 |
 | GET | `/api/turns/{id}/steps` | 一轮的完整活动记录 |
 | GET | `/api/inbox` | 助手面板的数据：审批、后台任务、记忆、定时任务 |
-| POST | `/api/approvals/{id}` | `{"decision": "approve"}` 或 `"deny"`，可以带 `note` |
+| POST | `/api/approvals/{id}` | 审批：`{"decision": "approve"}` 或 `"deny"`，可以带 `note`。填写卡片：`{"decision": "fill", "values": {"code": "…"}}`、`"deny"`（跳过）或 `"manual"`（自己去浏览器里弄） |
+| GET、POST、DELETE | `/api/conversations/{id}/repo` | 对话的代码仓库。POST 拉代码或更新：`{"url": "…", "branch": "…", "token": "…", "username": "…"}`，后三个可以不填。要令牌时返回 422，`needToken` 是主机名 |
+| GET | `/api/conversations/{id}/changes` | 仓库里的改动，带每个文件的 diff |
+| GET | `/api/git/connections` | 存了令牌的主机，不含令牌 |
+| DELETE | `/api/git/connections/{id}` | 删掉一个主机的令牌 |
 | POST | `/api/jobs/{id}/stop` | 停掉后台任务 |
 | GET、POST | `/api/memory` | 列出、添加记忆 |
 | DELETE | `/api/memory/{id}` | 删除记忆 |
@@ -153,9 +231,9 @@ first_token_timeout_ms: 8000
 | POST | `/api/schedules/{id}/run` | 现在跑一次 |
 | GET | `/api/models` | 模型和角色 |
 
-QA 会话的 id 就是它的对话 id，第一次打开时自动创建，并驱动这个会话的沙箱和实时浏览器。其他对话需要动手时会自动创建一个沙箱。
+会话的 id 就是它的对话 id，第一次打开时自动创建，并驱动这个会话的沙箱和实时浏览器。其他对话需要动手时会自动创建一个沙箱。
 
-事件流里的事件：`turn.start`、`status`（阶段、标题、工具条、步数）、`step`（活动记录，开始和结束各一次）、`reply.delta`、`reply.reset`（先流出的文字后面跟了工具调用，前端清掉）、`turn.end`、`message`（插话、对插话的回答和通知）、`job`、`approval`、`inbox`（助手面板的数据变了，重新取一次），以及 `resync`（错过的事件已经找不回，比如 BFF 重启过，前端重新加载对话）。
+事件流里的事件：`turn.start`、`status`（阶段、标题、工具条、步数）、`step`（活动记录，开始和结束各一次）、`reply.delta`、`reply.reset`（先流出的文字后面跟了工具调用，前端清掉）、`turn.end`、`message`（插话、对插话的回答和通知）、`job`、`approval`、`repo`（代码仓库拉取、改动、推送后的状态）、`inbox`（助手面板的数据变了，重新取一次），以及 `resync`（错过的事件已经找不回，比如 BFF 重启过，前端重新加载对话）。
 
 数据存在 `QA_DATA_DIR/agent.db`（SQLite，用 Node 22.13 起自带的 `node:sqlite`）。BFF 重启时，没跑完的轮次记为出错。
 

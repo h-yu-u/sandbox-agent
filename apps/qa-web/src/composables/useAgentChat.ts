@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, ref } from 'vue';
 import * as api from '../services/agentApi';
-import type { AgentEvent, AgentMessage, Approval, ChatItem, ConversationDetail, Job, TurnTrigger, TurnView } from '../types/agent';
+import type { AgentEvent, AgentMessage, Approval, ChatItem, ConversationDetail, Job, Repo, TurnTrigger, TurnView } from '../types/agent';
 
 const isLocal = (m: AgentMessage): boolean => m.id.startsWith('local_');
 const isActive = (j: Job): boolean => j.background && (j.state === 'running' || j.state === 'queued');
@@ -16,6 +16,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
   const turns = ref<Record<string, TurnView>>({});
   const jobs = ref<Job[]>([]);
   const approvals = ref<Approval[]>([]);
+  const repo = ref<Repo | null>(null);
   const runningTurnId = ref<string | null>(null);
   const sending = ref(false);
   const error = ref<string | null>(null);
@@ -64,7 +65,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
   const takeoverTurn = computed<TurnView | null>(() => {
     for (const item of [...items.value].reverse()) {
       const t = item.turn;
-      if (t && t.status?.phase === 'waiting' && t.status.waiting?.kind !== 'approval') return t;
+      if (t && t.status?.phase === 'waiting' && (t.status.waiting?.kind ?? 'takeover') === 'takeover') return t;
       if (item.users.length) return null;
     }
     return null;
@@ -74,10 +75,10 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     return status ? (status.waiting?.reason ?? status.headline) : null;
   });
 
-  /** Approvals the running turn's card does not show: background work asked for them. */
+  /** Approvals and forms the running turn's card does not show: background work asked for them. */
   const looseApprovals = computed<Approval[]>(() => {
     const waiting = runningTurnId.value ? turns.value[runningTurnId.value]?.status?.waiting : undefined;
-    const shown = waiting?.kind === 'approval' ? waiting.approvalId : null;
+    const shown = waiting && waiting.kind !== 'takeover' ? waiting.approvalId : null;
     return approvals.value.filter((a) => a.id !== shown);
   });
 
@@ -85,6 +86,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     messages.value = d.messages;
     jobs.value = d.jobs;
     approvals.value = d.approvals;
+    repo.value = d.repo ?? null;
     const next: Record<string, TurnView> = {};
     for (const t of d.turns) {
       next[t.id] = {
@@ -129,6 +131,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     turns.value = {};
     jobs.value = [];
     approvals.value = [];
+    repo.value = null;
     runningTurnId.value = null;
     sending.value = false;
     error.value = null;
@@ -243,6 +246,9 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
         approvals.value = ev.approval.state === 'pending' ? [...rest, ev.approval] : rest;
         break;
       }
+      case 'repo':
+        repo.value = ev.repo;
+        break;
       case 'inbox':
         options.onInbox?.();
         break;
@@ -348,6 +354,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     turns,
     items,
     jobs,
+    repo,
     looseApprovals,
     runningTurnId,
     isRunning,

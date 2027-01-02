@@ -7,6 +7,7 @@ export interface SandboxCreateResult {
   image: string;
   vnc_url: string;
   api_url: string;
+  ide_url?: string;
   preview_url?: string;
 }
 
@@ -150,6 +151,18 @@ export class SandboxClient {
       { cmd, cwd: '/workspace', name },
       20_000,
     );
+  }
+
+  /** Runs a short command to its end. `stdin` is the place for what must not show in a command line. */
+  async runCommand(sandboxId: string, cmd: string, opts: { stdin?: string; timeoutMs?: number } = {}): Promise<{ exitCode: number; stdout: string }> {
+    const timeoutMs = opts.timeoutMs ?? 10_000;
+    const res = await this.requestJson<{ exit_code: number; stdout?: string }>(
+      'POST',
+      `/v1/sandboxes/${encodeURIComponent(sandboxId)}/api/process/run`,
+      { cmd, timeout_ms: timeoutMs, ...(opts.stdin === undefined ? {} : { stdin: opts.stdin }) },
+      timeoutMs + 5_000,
+    );
+    return { exitCode: res.exit_code, stdout: res.stdout ?? '' };
   }
 
   async killProcess(sandboxId: string, procId: string): Promise<void> {

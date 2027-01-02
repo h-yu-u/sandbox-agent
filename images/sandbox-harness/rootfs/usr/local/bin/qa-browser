@@ -17,6 +17,9 @@ from typing import Any
 
 DEFAULT_API = "http://127.0.0.1:49983"
 DEFAULT_TOKEN_FILE = "/run/sandbox/token"
+# What the user filled in on a card (agent-say --need-input). Kept in memory,
+# and removed when the task ends.
+INPUT_FILE = "/dev/shm/agent-input/values.json"
 
 
 def read_token(token_file: str) -> str:
@@ -70,6 +73,16 @@ def build_target(args: argparse.Namespace) -> dict[str, Any]:
         target["x"] = float(parts[0].strip())
         target["y"] = float(parts[1].strip())
     return target
+
+
+def read_input(name: str) -> str:
+    """The value the user filled in for `name`. Never printed."""
+    path = Path(os.environ.get("QA_INPUT_FILE", INPUT_FILE))
+    values = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if name not in values:
+        known = ", ".join(values) or "none"
+        raise ValueError(f'the user has not filled in "{name}" (filled in: {known}); ask with agent-say --need-input')
+    return str(values[name])
 
 
 def print_json_or_text(raw: bytes, content_type: str) -> None:
@@ -203,7 +216,10 @@ def main() -> int:
     p_type.add_argument("--ref")
     p_type.add_argument("--selector")
     p_type.add_argument("--xy")
-    p_type.add_argument("--text", required=True)
+    what = p_type.add_mutually_exclusive_group(required=True)
+    what.add_argument("--text")
+    what.add_argument("--input", metavar="NAME",
+                      help="type what the user filled in for NAME on an agent-say --need-input card, without showing it")
     p_type.add_argument("--clear", action="store_true")
     p_type.add_argument("--submit", action="store_true")
 
@@ -310,7 +326,11 @@ def main() -> int:
             print_json_or_text(raw, ct)
         elif args.cmd == "type":
             body = build_target(args)
-            body["text"] = args.text
+            if args.input:
+                body["text"] = read_input(args.input)
+                body["private"] = True
+            else:
+                body["text"] = args.text
             if args.clear:
                 body["clear"] = True
             if args.submit:

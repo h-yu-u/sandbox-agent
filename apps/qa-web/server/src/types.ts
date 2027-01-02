@@ -64,6 +64,9 @@ export interface QaSession {
   sandboxId: string;
   vncUrl: string;
   apiUrl: string;
+  /** The editor in the browser, and the address of a port in the sandbox with {port} to fill in. Missing on older sessions. */
+  ideUrl?: string;
+  previewUrl?: string;
   harness: HarnessKind;
   model: string;
   harnessSessions: Partial<Record<HarnessKind, string>>;

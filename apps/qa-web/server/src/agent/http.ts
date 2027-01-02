@@ -8,8 +8,12 @@
 //   POST   /api/turns/{id}/stop                stop a turn
 //   POST   /api/turns/{id}/background          move its sandbox work to the background
 //   GET    /api/turns/{id}/steps               the turn's activity log
+//   GET, POST, DELETE /api/conversations/{id}/repo   its code repository: { url, branch?, token?, username? }
+//   GET    /api/conversations/{id}/changes     what changed in the repository, with the diff
+//   GET    /api/git/connections                hosts with a saved token; DELETE /api/git/connections/{id}
 //   GET    /api/inbox                          approvals, background work, memories, schedules
-//   POST   /api/approvals/{id}                 { decision: approve | deny, note? }
+//   POST   /api/approvals/{id}                 { decision: approve | deny, note? }; a form takes
+//                                              { decision: fill, values }, deny (skip) or manual
 //   POST   /api/jobs/{id}/stop
 //   GET, POST /api/memory, DELETE /api/memory/{id}
 //   GET, POST /api/schedules, PATCH, DELETE /api/schedules/{id}, POST /api/schedules/{id}/run
@@ -20,6 +24,8 @@ import { readJsonBody, sendError, sendJson } from '../http/util.js';
 import type { QaSession } from '../types.js';
 import type { ApprovalCenter } from './approvals.js';
 import type { EventHub } from './events.js';
+import type { GitConnections } from './git/connections.js';
+import type { RepoService } from './git/service.js';
 import type { JobManager } from './jobs.js';
 import type { MemoryBook } from './memory.js';
 import type { ModelRouter } from './model/router.js';
@@ -37,6 +43,8 @@ export interface AgentRouteDeps {
   approvals: ApprovalCenter;
   memory: MemoryBook;
   scheduler: Scheduler;
+  repos: RepoService;
+  connections: GitConnections;
   /** The QA session with this id, whose conversation is created on first use. */
   qaSession?(id: string): QaSession | undefined;
   /** Saves the target URL and sub-agent settings the UI sent with a message onto the QA session. */
@@ -120,7 +128,7 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       }
     }
 
-    const convMatch = /^\/api\/conversations\/([^/]+)(\/messages|\/events)?$/.exec(p);
+    const convMatch = /^\/api\/conversations\/([^/]+)(\/messages|\/events|\/repo|\/changes)?$/.exec(p);
     if (convMatch) {
       const id = decodeURIComponent(convMatch[1]);
       const sub = convMatch[2] ?? '';
@@ -138,6 +146,7 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           live: live ? { ...live, steps: store.listSteps(live.turnId) } : null,
           jobs: jobs.active(conv.id).filter((j) => j.background),
           approvals: store.listApprovals({ conversationId: conv.id, pending: true }),
+          repo: deps.repos.get(conv.id),
           lastEventId: hub.currentId(conv.id),
         });
         return true;
@@ -166,6 +175,30 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
         const posted = runtime.postMessage(conv.id, content, prefs, cleanPref(body.clientId));
         posted.done.catch((err) => console.error('[agent] turn failed:', err));
         sendJson(res, 202, { turnId: posted.turnId, userMessageId: posted.userMessageId, interjected: posted.interjected });
+        return true;
+      }
+      if (sub === '/repo') {
+        if (method === 'GET') {
+          sendJson(res, 200, { repo: deps.repos.get(conv.id) });
+          return true;
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const text = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() && v.length <= 2000 ? v.trim() : undefined);
+          const out = await deps.repos.open(conv, { url: text(body.url) ?? '', branch: text(body.branch), token: text(body.token), username: text(body.username) });
+          // 422, so the form can tell "give me a token" from a broken server.
+          if (out.ok) sendJson(res, 200, { repo: out.repo, note: out.note });
+          else sendJson(res, 422, { error: out.error, needToken: out.needToken ?? null });
+          return true;
+        }
+        if (method === 'DELETE') {
+          deps.repos.detach(conv.id);
+          sendJson(res, 200, { repo: null });
+          return true;
+        }
+      }
+      if (sub === '/changes' && method === 'GET') {
+        sendJson(res, 200, { changes: deps.repos.get(conv.id)?.state === 'ready' ? await deps.repos.changes(conv) : null });
         return true;
       }
       if (sub === '/events' && method === 'GET') {
@@ -200,6 +233,18 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       return true;
     }
 
+    if (p === '/api/git/connections' && method === 'GET') {
+      sendJson(res, 200, { connections: deps.connections.list() });
+      return true;
+    }
+    const gitMatch = /^\/api\/git\/connections\/([^/]+)$/.exec(p);
+    if (gitMatch && method === 'DELETE') {
+      const id = decodeURIComponent(gitMatch[1]);
+      if (deps.connections.remove(id)) sendJson(res, 200, { deleted: id });
+      else sendError(res, 404, `Connection not found: ${id}`);
+      return true;
+    }
+
     if (p === '/api/inbox' && method === 'GET') {
       const titles: Record<string, string> = {};
       for (const c of store.listConversations()) titles[c.id] = deps.qaSession?.(c.id)?.title ?? c.title;
@@ -217,14 +262,22 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
     const approvalMatch = /^\/api\/approvals\/([^/]+)$/.exec(p);
     if (approvalMatch && method === 'POST') {
       const body = await readJsonBody(req);
-      if (body.decision !== 'approve' && body.decision !== 'deny') {
-        sendError(res, 400, 'decision must be approve or deny');
+      const id = decodeURIComponent(approvalMatch[1]);
+      const asked = store.getApproval(id);
+      const allowed = asked?.kind !== 'input' ? ['approve', 'deny'] : asked.purpose === 'page' ? ['fill', 'deny', 'manual'] : ['fill', 'deny'];
+      if (typeof body.decision !== 'string' || !allowed.includes(body.decision)) {
+        sendError(res, 400, `decision must be ${allowed.join(' or ')}`);
         return true;
       }
-      const id = decodeURIComponent(approvalMatch[1]);
       const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : '';
-      const approval = approvals.decide(id, body.decision === 'approve', note);
-      if (approval) sendJson(res, 200, { approval });
+      const approval =
+        body.decision === 'fill'
+          ? approvals.fill(id, body.values)
+          : body.decision === 'manual'
+            ? approvals.takeOver(id)
+            : approvals.decide(id, body.decision === 'approve', note);
+      if (approval && 'error' in approval) sendError(res, 400, approval.error);
+      else if (approval) sendJson(res, 200, { approval });
       else if (store.getApproval(id)) sendError(res, 409, '这个请求已经处理过，或者过期了');
       else sendError(res, 404, `Approval not found: ${id}`);
       return true;

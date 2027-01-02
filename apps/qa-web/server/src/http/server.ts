@@ -65,7 +65,7 @@ export function artifactResponseHeaders(relPath: string): Record<string, string>
 }
 
 /**
- * Refuses requests that do not come from the QA Studio UI: a Host header
+ * Refuses requests that do not come from this app's UI: a Host header
  * outside the allowlist (DNS rebinding), an Origin outside the allowlist
  * (another site in the user's browser), a state-changing request that is not
  * JSON (a cross-site form post), or a missing token when one is configured.
@@ -252,7 +252,7 @@ export function createQaServer(
         const title =
           typeof body.title === 'string' && body.title.trim()
             ? body.title.trim()
-            : targetUrl || `QA 会话 ${new Date().toLocaleTimeString('zh-CN', { hour12: false })}`;
+            : targetUrl || '新会话';
         const harness: HarnessKind = VALID_HARNESSES.has(body.harness as HarnessKind)
           ? (body.harness as HarnessKind)
           : 'claude';
@@ -271,6 +271,8 @@ export function createQaServer(
           sandboxId: sb.id,
           vncUrl: sb.vnc_url,
           apiUrl: sb.api_url,
+          ideUrl: sb.ide_url,
+          previewUrl: sb.preview_url,
           harness,
           model,
           harnessSessions: {},

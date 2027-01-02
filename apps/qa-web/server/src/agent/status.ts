@@ -5,7 +5,7 @@
 // - a tool chip shows only for calls still running after `toolDelayMs`
 //   (300 ms), so quick calls go to the activity log without flashing;
 // - phase changes (waiting, done, error) apply at once.
-import type { StatusPhase, ToolChip, TurnStatus } from './types.js';
+import type { Approval, StatusPhase, ToolChip, TurnStatus } from './types.js';
 
 export interface StatusGateOptions {
   minHeadlineMs?: number;
@@ -124,11 +124,19 @@ export class StatusGate {
     }
   }
 
-  wait(reason: string, approval?: { id: string; risk: string }): void {
+  /** The card waits for the user: to act in the live browser, or to answer `ask`. */
+  wait(reason: string, ask?: Pick<Approval, 'id' | 'risk' | 'kind' | 'fields' | 'purpose'>): void {
     if (this.closed) return;
     this.clearHeadlineTimer();
+    // The tool that led here is over; its chip must not come back after the answer.
+    if (this.pendingTool) this.toolEnd(this.pendingTool.key);
+    this.state.tool = null;
     this.state.phase = 'waiting';
-    this.state.waiting = approval ? { kind: 'approval', reason, approvalId: approval.id, risk: approval.risk } : { kind: 'takeover', reason };
+    this.state.waiting = !ask
+      ? { kind: 'takeover', reason }
+      : ask.kind === 'input'
+        ? { kind: 'input', reason, approvalId: ask.id, fields: ask.fields, purpose: ask.purpose }
+        : { kind: 'approval', reason, approvalId: ask.id, risk: ask.risk };
     this.applyHeadline(reason);
   }
 

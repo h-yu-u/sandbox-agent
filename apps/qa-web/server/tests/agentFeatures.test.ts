@@ -15,7 +15,7 @@ import { ReplyFilter } from '../src/agent/reply.js';
 import { Scheduler } from '../src/agent/scheduler.js';
 import { AgentStore } from '../src/agent/store.js';
 import type { Job, Schedule } from '../src/agent/types.js';
-import { parseHarnessJsonLine } from '../src/core/harness.js';
+import { extractAgentSays, parseHarnessJsonLine, parseInputFields, type InputField } from '../src/core/harness.js';
 import { REPORT_DIR } from '../src/core/replay.js';
 import { SessionStore } from '../src/services/sessionStore.js';
 import { FakeSandbox, ScriptedModel, bash, cfgOf, claudeLine, ofType, say, setup, toolCall, until } from './agentKit.js';
@@ -245,6 +245,135 @@ describe('approvals', () => {
     await done;
     expect(sandbox.cmds).toHaveLength(1);
     expect(JSON.parse(lastContent(model.calls[1]))).toMatchObject({ approvals: [{ decision: 'denied', note: '别在线上下' }] });
+  });
+});
+
+// ---------- fill-in cards ----------
+
+describe('fill-in cards', () => {
+  const SECRET = '739154';
+  const askCode = claudeLine([bash('agent-say --need-input "填一下短信验证码" --field "code:短信验证码:code:发到尾号 8000 的手机"')]);
+  const finished = (result: string) => JSON.stringify({ type: 'result', session_id: 'cc-1', result });
+  const script = (reply = '登录好了。') => (req: ModelRequest, n: number) => isReading(req) ? verdict('question', '在等你填。') : n === 1 ? runQa() : say(reply);
+  const filesPut = (sandbox: FakeSandbox) => sandbox.ran.filter((r) => r.stdin !== undefined);
+
+  it('reads the fields, and fills gaps a model leaves', () => {
+    const { says, rest } = extractAgentSays(`agent-say --need-input "登录一下" --field "user:账号:text" --field 'pwd:密码:password' && echo ok`);
+    expect(says).toEqual([{ text: '登录一下', needHuman: false, fields: [{ name: 'user', label: '账号', type: 'text' }, { name: 'pwd', label: '密码', type: 'password' }] }]);
+    expect(rest).toBe('echo ok');
+    expect(parseInputFields(['role:角色:select:管理员,访客', '验证码', 'x:地址:url:http://a.b'], '')).toEqual([
+      { name: 'role', label: '角色', type: 'select', options: ['管理员', '访客'] },
+      { name: 'value2', label: '验证码', type: 'text' },
+      { name: 'x', label: '地址', type: 'text', hint: 'http://a.b' },
+    ]);
+    expect(parseInputFields([], '填一下邀请码')).toEqual([{ name: 'value', label: '填一下邀请码', type: 'text' }]);
+  });
+
+  it('shows the form, hands the value to the sandbox, and keeps it nowhere else', async () => {
+    const { runtime, events, approvals, sandbox, model, store } = setup(script());
+    sandbox.runs = [[claudeLine([bash('qa-browser click --ref e12')]), askCode], [finished('登录成功')]];
+    const { done } = runtime.postMessage('qa_1', '测登录后的首页');
+    await until(() => ofType(events, 'approval').length, 'the form');
+    const form = ofType(events, 'approval')[0].approval;
+    const fields = [{ name: 'code', label: '短信验证码', type: 'code', hint: '发到尾号 8000 的手机' }];
+    expect(form).toMatchObject({ kind: 'input', state: 'pending', fields });
+    expect(ofType(events, 'status').pop()).toMatchObject({ phase: 'waiting', waiting: { kind: 'input', approvalId: form.id, reason: '填一下短信验证码', fields } });
+    // A yes without the value does nothing, and a form with gaps stays open.
+    expect(approvals.decide(form.id, true)).toBeNull();
+    expect(approvals.fill(form.id, { code: '  ' })).toEqual({ error: '“短信验证码”还没填' });
+    expect(approvals.fill(form.id, { code: ` ${SECRET} ` })).toMatchObject({ state: 'approved' });
+    await done;
+
+    // The card goes on without the tool from before the form.
+    expect(ofType(events, 'status').find((e) => e.headline === '收到，正在填进页面')).toMatchObject({ phase: 'subagent', tool: null });
+    expect(filesPut(sandbox)).toHaveLength(1);
+    expect(JSON.parse(filesPut(sandbox)[0].stdin!)).toEqual({ code: SECRET });
+    expect(sandbox.ran.at(-1)!.cmd).toBe('rm -rf /dev/shm/agent-input');
+    // The sub-agent goes on in its own session and is told the name, not the value.
+    expect(sandbox.cmds[1]).toContain('cc-1');
+    expect(sandbox.cmds[1]).toContain('短信验证码（code）');
+    expect(JSON.parse(lastContent(model.calls[1]))).toMatchObject({ ok: true, inputs: [{ summary: '填一下短信验证码', fields: ['短信验证码'], result: '用户填好了' }] });
+    const kept = JSON.stringify([events, model.calls, sandbox.cmds, sandbox.ran.map((r) => r.cmd), store.getApproval(form.id), store.listMessages('qa_1'), store.listSteps(form.turnId)]);
+    expect(kept).not.toContain(SECRET);
+  });
+
+  it('asks again with a fresh form when the page refuses the value', async () => {
+    const { runtime, events, approvals, sandbox } = setup(script());
+    const again = claudeLine([bash('agent-say --need-input "验证码不对，再填一次" --field "code:短信验证码:code"')]);
+    sandbox.runs = [[askCode], [again], [finished('登录成功')]];
+    const { done } = runtime.postMessage('qa_1', '测登录');
+    const pending = () => ofType(events, 'approval').filter((e) => e.approval.state === 'pending');
+    await until(() => pending().length === 1, 'the first form');
+    approvals.fill(pending()[0].approval.id, { code: '111111' });
+    await until(() => pending().length === 2, 'the second form');
+    approvals.fill(pending()[1].approval.id, { code: '222222' });
+    await done;
+    expect(filesPut(sandbox).map((r) => JSON.parse(r.stdin!))).toEqual([{ code: '111111' }, { code: '222222' }]);
+    expect(ofType(events, 'turn.end')[0].status).toBe('done');
+  });
+
+  it('goes on without the value when the user skips it', async () => {
+    const { runtime, events, sandbox, model } = setup(script('其余都测了。'));
+    sandbox.runs = [[askCode], [finished('没登录，只测了登录页')]];
+    const { done } = runtime.postMessage('qa_1', '测登录');
+    await until(() => ofType(events, 'approval').length, 'the form');
+    runtime.postMessage('qa_1', '跳过');
+    await done;
+    expect(sandbox.ran).toEqual([]);
+    expect(sandbox.cmds[1]).toContain('选择跳过');
+    expect(JSON.parse(lastContent(model.calls[1]))).toMatchObject({ ok: true, inputs: [{ result: '用户跳过了' }] });
+  });
+
+  it('becomes a takeover when the user would rather do it in the browser', async () => {
+    const { runtime, events, approvals, sandbox } = setup(script('你来填，好了点“我已完成”。'));
+    sandbox.runs = [[askCode]];
+    const { done } = runtime.postMessage('qa_1', '测登录');
+    await until(() => ofType(events, 'approval').length, 'the form');
+    expect(approvals.takeOver(ofType(events, 'approval')[0].approval.id)).toMatchObject({ state: 'manual' });
+    await done;
+    expect(sandbox.cmds).toHaveLength(1);
+    expect(ofType(events, 'turn.end')[0].status).toBe('needs_human');
+    expect(ofType(events, 'status').pop()).toMatchObject({ phase: 'waiting', waiting: { kind: 'takeover', reason: '填一下短信验证码' } });
+  });
+
+  it('takes the code when it is typed into the chat, without keeping it there', async () => {
+    const { runtime, events, sandbox, store, model } = setup(script());
+    sandbox.runs = [[askCode], [finished('登录成功')]];
+    const { done } = runtime.postMessage('qa_1', '测登录');
+    await until(() => ofType(events, 'approval').length, 'the form');
+    runtime.postMessage('qa_1', '好了');
+    await until(() => store.listMessages('qa_1').some((m) => m.content.includes('在上面的卡片里填好')), 'the pointer to the card');
+    expect(sandbox.cmds).toHaveLength(1);
+    runtime.postMessage('qa_1', SECRET);
+    await done;
+    expect(JSON.parse(filesPut(sandbox)[0].stdin!)).toEqual({ code: SECRET });
+    expect(store.listMessages('qa_1').map((m) => m.content)).toContain('短信验证码 ••••••');
+    expect(JSON.stringify([events, model.calls, store.listMessages('qa_1')])).not.toContain(SECRET);
+  });
+
+  it('stops a sub-agent that goes on without waiting for the form', async () => {
+    const { runtime, events, approvals, sandbox } = setup(script());
+    sandbox.runs = [[askCode, claudeLine([bash('qa-browser type --ref e5 --text 000000')]), claudeLine([bash('qa-browser click --ref e6')])], [finished('好了')]];
+    const { done } = runtime.postMessage('qa_1', '测登录');
+    await until(() => ofType(events, 'approval').length, 'the form');
+    expect(sandbox.killed).toEqual(['p1']);
+    approvals.fill(ofType(events, 'approval')[0].approval.id, { code: SECRET });
+    await done;
+    expect(sandbox.cmds).toHaveLength(2);
+  });
+
+  it('asks from a background job, and drops the form when the job is stopped', async () => {
+    const { runtime, events, sandbox, jobs } = setup((_req, n) => (n === 1 ? runQa({ background: true }) : say('在后台。')));
+    sandbox.runs = [[askCode]];
+    await runtime.postMessage('qa_1', '巡检').done;
+    await until(() => ofType(events, 'approval').length, 'the form');
+    expect(ofType(events, 'approval')[0].approval).toMatchObject({ kind: 'input', jobId: jobs.active()[0].id });
+    await until(() => jobs.active()[0].headline.startsWith('等你填写'), 'the headline');
+    jobs.stop(jobs.active()[0].id);
+    await until(() => ofType(events, 'approval').length === 2, 'the form to go');
+    expect(ofType(events, 'approval')[1].approval.state).toBe('cancelled');
+    await until(() => jobs.active().length === 0, 'the stop');
+    expect(sandbox.cmds).toHaveLength(1);
   });
 });
 
@@ -637,6 +766,19 @@ describe('agent routes for approvals, memory and schedules', () => {
     expect((await call('POST', '/api/approvals/nope', { decision: 'deny' })).status).toBe(404);
     await done;
 
+    const form = (fields: InputField[]) => kit.approvals.request({ conversationId: 'qa_1', turnId: 't', summary: '登录一下', fields });
+    const login = form([{ name: 'user', label: '账号', type: 'text' }, { name: 'pwd', label: '密码', type: 'password' }]);
+    const url = `/api/approvals/${login.approval.id}`;
+    expect((await call('POST', url, { decision: 'approve' })).status).toBe(400);
+    expect(await call('POST', url, { decision: 'fill', values: { user: 'qa01' } })).toEqual({ status: 400, body: { error: '“密码”还没填' } });
+    const filled = await call('POST', url, { decision: 'fill', values: { user: 'qa01', pwd: ' s3cret ', other: 'x' } });
+    expect(filled).toMatchObject({ status: 200, body: { approval: { state: 'approved' } } });
+    expect(JSON.stringify(filled.body)).not.toContain('s3cret');
+    expect((await login.settled).values).toEqual({ user: 'qa01', pwd: ' s3cret ' });
+    expect((await call('POST', url, { decision: 'fill', values: { user: 'a', pwd: 'b' } })).status).toBe(409);
+    const byHand = form([{ name: 'code', label: '验证码', type: 'code' }]);
+    expect((await call('POST', `/api/approvals/${byHand.approval.id}`, { decision: 'manual' })).body.approval.state).toBe('manual');
+
     const mem = await call('POST', '/api/memory', { content: '回复短一点' });
     expect(mem.status).toBe(201);
     expect((await call('POST', '/api/memory', { content: '' })).status).toBe(400);
@@ -646,7 +788,7 @@ describe('agent routes for approvals, memory and schedules', () => {
     expect((await call('PATCH', `/api/schedules/${sch.body.schedule.id}`, { enabled: false })).body.schedule).toMatchObject({ enabled: false, nextRunAt: null });
 
     const inbox = (await call('GET', '/api/inbox')).body;
-    expect(inbox.approvals[0].state).toBe('approved');
+    expect(inbox.approvals.map((a: { state: string }) => a.state).sort()).toEqual(['approved', 'approved', 'manual']);
     expect(inbox.memories).toHaveLength(1);
     expect(inbox.schedules).toHaveLength(1);
     expect(inbox.titles.qa_1).toBe('t');

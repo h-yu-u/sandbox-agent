@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import type { Approval, Inbox, Job, Schedule } from '../types/agent';
 import { describeCron, formatTime } from '../utils/agentHelpers';
 import AgentIcon from './AgentIcon.vue';
+import InputForm from './InputForm.vue';
 
 // What the agent keeps between turns, across conversations: approvals,
 // background work, memories and schedules. Everything here can be undone
@@ -38,7 +39,7 @@ const tab = ref<Tab>('approvals');
 tab.value = pending.value.length ? 'approvals' : activeJobs.value.length ? 'jobs' : 'memories';
 
 const tabs = computed<{ id: Tab; label: string; count: number }[]>(() => [
-  { id: 'approvals', label: '审批', count: pending.value.length },
+  { id: 'approvals', label: '等你处理', count: pending.value.length },
   { id: 'jobs', label: '后台', count: activeJobs.value.length },
   { id: 'memories', label: '记忆', count: props.inbox.memories.length },
   { id: 'schedules', label: '定时', count: props.inbox.schedules.length },
@@ -65,9 +66,12 @@ const APPROVAL_STATE: Record<Approval['state'], string> = {
   pending: '等你决定',
   approved: '已同意',
   denied: '已拒绝',
+  manual: '改成自己处理',
   expired: '超时没人处理',
   cancelled: '已取消',
 };
+const INPUT_STATE: Partial<typeof APPROVAL_STATE> = { approved: '已填写', denied: '已跳过' };
+const stateOf = (a: Approval): string => (a.kind === 'input' ? INPUT_STATE[a.state] : undefined) ?? APPROVAL_STATE[a.state];
 const JOB_STATE: Record<Job['state'], string> = {
   queued: '排队中',
   running: '在跑',
@@ -118,21 +122,24 @@ function removeSchedule(s: Schedule): void {
     <div class="panel-body">
       <template v-if="tab === 'approvals'">
         <p v-if="!pending.length && !decided.length" class="panel-empty">
-          Agent 要在线上提交、发消息、花钱或删数据之前，会先在这里等你点头。
+          Agent 要在线上提交、发消息、花钱或删数据之前，会先在这里等你点头。要你填验证码、账号时也在这里。
         </p>
         <article v-for="a in pending" :key="a.id" class="panel-item warn">
           <div class="item-title">{{ a.summary }}</div>
           <div v-if="a.risk" class="item-sub">{{ a.risk }}</div>
+          <InputForm v-if="a.kind === 'input'" :id="a.id" class="item-form" :fields="a.fields" :purpose="a.purpose" />
           <div class="item-foot">
             <button type="button" class="item-link" @click="emit('goTo', a.conversationId)">{{ titleOf(a.conversationId) }}</button>
             <span class="item-gap" />
-            <button type="button" class="btn-secondary small" @click="emit('decide', a.id, false)">拒绝</button>
-            <button type="button" class="btn-primary small" @click="emit('decide', a.id, true)">同意</button>
+            <template v-if="a.kind !== 'input'">
+              <button type="button" class="btn-secondary small" @click="emit('decide', a.id, false)">拒绝</button>
+              <button type="button" class="btn-primary small" @click="emit('decide', a.id, true)">同意</button>
+            </template>
           </div>
         </article>
         <article v-for="a in decided" :key="a.id" class="panel-item past">
           <div class="item-title">{{ a.summary }}</div>
-          <div class="item-sub">{{ APPROVAL_STATE[a.state] }} · {{ formatTime(a.decidedAt) }}{{ a.note ? ` · ${a.note}` : '' }}</div>
+          <div class="item-sub">{{ stateOf(a) }} · {{ formatTime(a.decidedAt) }}{{ a.note ? ` · ${a.note}` : '' }}</div>
         </article>
       </template>
 
@@ -350,6 +357,10 @@ function removeSchedule(s: Schedule): void {
 
 .item-sub.err {
   color: var(--err);
+}
+
+.item-form {
+  margin: 8px 0 4px;
 }
 
 .item-foot {

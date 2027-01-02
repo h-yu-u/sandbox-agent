@@ -2,12 +2,16 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Option, Select, Sender } from '@king-design/vue';
 import type { MessageSendPayload } from '@king-design/vue';
-import type { Approval, ChatItem, Inbox, Job } from '../types/agent';
+import type { Approval, ChatItem, Inbox, Job, Repo } from '../types/agent';
+import type { OpenRepoInput } from '../services/agentApi';
 import type { HarnessKind, ModelOption, QaSession } from '../types/qa';
 import { HARNESS_OPTIONS, QUICK_SCENARIOS } from '../utils/qaHelpers';
 import { formatElapsed } from '../utils/agentHelpers';
 import AgentIcon from './AgentIcon.vue';
+import InputForm from './InputForm.vue';
 import AgentPanel from './AgentPanel.vue';
+import { LinkText } from './LinkText';
+import RepoPanel from './RepoPanel.vue';
 import TurnStatusCard from './TurnStatusCard.vue';
 
 const props = defineProps<{
@@ -24,12 +28,18 @@ const props = defineProps<{
   inboxError: string | null;
   pendingCount: number;
   targetUrl: string;
+  /** The code repository of this conversation. */
+  repo: Repo | null;
+  repoPanelOpen: boolean;
+  openRepo: (input: OpenRepoInput) => Promise<string>;
   harness: HarnessKind;
   model: string;
   models: ModelOption[];
   draft: string;
   isCreating: boolean;
   isRunning: boolean;
+  /** Something works in the sandbox, in a turn or in the background. */
+  isSandboxBusy: boolean;
   errorMessage: string | null;
 }>();
 
@@ -38,6 +48,8 @@ const emit = defineEmits<{
   'update:harness': [value: HarnessKind];
   'update:model': [value: string];
   'update:draft': [value: string];
+  'update:repoPanelOpen': [value: boolean];
+  removeRepo: [];
   selectSession: [id: string];
   createSession: [];
   deleteSession: [id: string];
@@ -88,6 +100,13 @@ function goTo(conversationId: string): void {
   showPanel.value = false;
   emit('selectSession', conversationId);
 }
+
+const repoLabel = computed(() => {
+  const r = props.repo;
+  if (!r) return '代码仓库';
+  if (r.state === 'cloning') return `正在拉 ${r.path}${r.progress ? ` ${r.progress}%` : ''}`;
+  return r.state === 'error' ? `${r.path} 没拉下来` : r.path;
+});
 
 const lastKey = computed(() => props.items[props.items.length - 1]?.key ?? '');
 
@@ -142,7 +161,7 @@ watch(
     <header class="pane-header">
       <div class="brand-row">
         <span class="brand-dot" :class="{ busy: isRunning }" />
-        <h1 class="brand-title">QA Studio</h1>
+        <h1 class="brand-title">Sandbox Agent</h1>
       </div>
       <div class="session-controls">
         <Select
@@ -171,12 +190,13 @@ watch(
         <button
           v-if="activeSession"
           type="button"
-          class="btn-ghost danger"
+          class="panel-toggle danger"
           aria-label="删除当前会话"
+          title="删除当前会话"
           :disabled="isRunning"
           @click="confirmDelete"
         >
-          删除
+          <AgentIcon name="trash" :size="15" />
         </button>
         <button
           type="button"
@@ -184,7 +204,7 @@ watch(
           :class="{ active: showPanel }"
           :aria-expanded="showPanel"
           aria-controls="agent-panel"
-          title="审批、后台任务、记忆和定时"
+          title="等你处理的事、后台任务、记忆和定时"
           @click="togglePanel"
         >
           <AgentIcon name="layers" :size="15" />
@@ -213,18 +233,41 @@ watch(
     />
 
     <div class="target-bar">
-      <label class="target-label" for="qa-target-url">目标网址</label>
-      <input
-        id="qa-target-url"
-        type="url"
-        class="target-input"
-        placeholder="https://your-app.example.com 或 http://localhost:3000"
-        :value="targetUrl"
-        :disabled="isRunning"
-        @input="onTargetInput"
-        @blur="emit('syncTargetUrl')"
-      />
+      <button
+        type="button"
+        class="context-chip"
+        :class="[repo?.state ?? 'none', { active: repoPanelOpen }]"
+        :aria-expanded="repoPanelOpen"
+        :title="repo ? `${repo.host}/${repo.path}` : '要改代码时加一个仓库'"
+        @click="emit('update:repoPanelOpen', !repoPanelOpen)"
+      >
+        <AgentIcon name="git" :size="14" />
+        <span class="context-text">{{ repoLabel }}</span>
+      </button>
+      <label class="context-url">
+        <AgentIcon name="globe" :size="14" />
+        <span class="sr-only">网址</span>
+        <input
+          type="url"
+          class="target-input"
+          placeholder="网址，测网页时填"
+          :value="targetUrl"
+          :disabled="isRunning"
+          @input="onTargetInput"
+          @blur="emit('syncTargetUrl')"
+        />
+      </label>
     </div>
+
+    <RepoPanel
+      v-if="repoPanelOpen"
+      :key="activeSession?.id ?? 'new'"
+      :repo="repo"
+      :busy="isSandboxBusy"
+      :open="openRepo"
+      @remove="emit('removeRepo')"
+      @close="emit('update:repoPanelOpen', false)"
+    />
 
     <div v-if="errorMessage" class="alert-banner error" role="alert">
       <span>{{ errorMessage }}</span>
@@ -232,9 +275,9 @@ watch(
 
     <div ref="listRef" class="chat-scroll">
       <div v-if="items.length === 0" class="empty-chat">
-        <p class="empty-title">直接说要做什么，比如“帮我测一下登录页”</p>
+        <p class="empty-title">想做什么，直接说</p>
         <p class="empty-sub">
-          主 Agent 先回你；需要动手时，它会派子 Agent 在右侧真实浏览器里跑，过程显示在一条实时状态消息里。遇到登录或验证码时可以随时点击画面接管。
+          改代码、测网页、查资料、处理数据都行。它在一台云端沙箱里动手，你能在右侧看着，也能随时接手。仓库和网址用得上再填。
         </p>
         <div class="scenario-grid">
           <button
@@ -286,7 +329,7 @@ watch(
               >
                 {{ m.content }}
               </div>
-              <div v-if="item.reply" class="message-bubble reply">{{ item.reply }}</div>
+              <div v-if="item.reply" class="message-bubble reply"><LinkText :text="item.reply" /></div>
               <div
                 v-if="item.key === lastKey && item.turn?.state === 'done' && (activeSession?.report || item.turn.suggestion)"
                 class="message-actions"
@@ -311,14 +354,17 @@ watch(
     </div>
 
     <div v-if="approvals.length || jobs.length" class="work-strip">
-      <div v-for="a in approvals" :key="a.id" class="strip-row approval">
-        <AgentIcon name="shield" :size="14" />
+      <div v-for="a in approvals" :key="a.id" class="strip-row approval" :class="{ form: a.kind === 'input' }">
+        <AgentIcon :name="a.kind === 'input' ? 'edit' : 'shield'" :size="14" />
         <span class="strip-main">
           <span class="strip-title">{{ a.summary }}</span>
-          <span class="strip-sub">{{ a.risk || '后台任务在等你同意' }}</span>
+          <InputForm v-if="a.kind === 'input'" :id="a.id" class="strip-form" :fields="a.fields" :purpose="a.purpose" />
+          <span v-else class="strip-sub">{{ a.risk || '后台任务在等你同意' }}</span>
         </span>
-        <button type="button" class="btn-secondary small" @click="emit('decide', a.id, false)">拒绝</button>
-        <button type="button" class="btn-primary small" @click="emit('decide', a.id, true)">同意</button>
+        <template v-if="a.kind !== 'input'">
+          <button type="button" class="btn-secondary small" @click="emit('decide', a.id, false)">拒绝</button>
+          <button type="button" class="btn-primary small" @click="emit('decide', a.id, true)">同意</button>
+        </template>
       </div>
       <div v-for="j in jobs" :key="j.id" class="strip-row">
         <span class="strip-spin" :class="{ still: j.state === 'queued' }" aria-hidden="true" />

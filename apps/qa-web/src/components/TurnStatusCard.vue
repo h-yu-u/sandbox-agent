@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue';
 import type { AgentStep, StatusPhase, TurnView } from '../types/agent';
 import { formatElapsed } from '../utils/agentHelpers';
 import AgentIcon from './AgentIcon.vue';
+import InputForm from './InputForm.vue';
 
 // The one status message of a turn. While the turn runs it shows what the
 // agent is doing (headline), which tool is working (chip), the step count
@@ -51,6 +52,11 @@ const approval = computed(() => {
   const w = props.turn?.status?.waiting;
   return running.value && phase.value === 'waiting' && w?.kind === 'approval' ? w : null;
 });
+/** The form this card asks the user to fill in. */
+const input = computed(() => {
+  const w = props.turn?.status?.waiting;
+  return running.value && phase.value === 'waiting' && w?.kind === 'input' ? w : null;
+});
 // Against double clicks; comes back if the answer never got through.
 const deciding = ref(false);
 function decide(approve: boolean): void {
@@ -83,7 +89,7 @@ const indicator = computed(() => {
     case 'stopped':
       return 'stop';
     case 'waiting':
-      return props.turn?.status?.waiting?.kind === 'approval' ? 'shield' : 'alert';
+      return { approval: 'shield', input: 'edit', takeover: 'alert' }[props.turn?.status?.waiting?.kind ?? 'takeover'];
     default:
       return chip.value?.icon ?? 'agent';
   }
@@ -152,13 +158,16 @@ const TOOL_ICONS: Record<string, string> = {
   schedule_create: 'clock',
   schedule_cancel: 'clock',
   ask_approval: 'shield',
+  repo_open: 'git',
+  repo_changes: 'diff',
+  repo_deliver: 'git',
 };
 
 function stepIcon(s: AgentStep): string {
   if (s.kind === 'say') return 'say';
   if (s.kind === 'model') return 'model';
   if (s.kind === 'error') return 'x';
-  if (s.kind === 'approval') return 'shield';
+  if (s.kind === 'approval') return s.label.startsWith('请你填写') ? 'edit' : 'shield';
   if (s.kind === 'subagent') return s.tool ?? 'tool';
   return TOOL_ICONS[s.tool ?? ''] ?? 'tool';
 }
@@ -216,6 +225,7 @@ function stepState(s: AgentStep): 'run' | 'ok' | 'fail' | 'none' {
       <button type="button" class="btn-secondary small" :disabled="deciding" @click="decide(false)">拒绝</button>
       <button type="button" class="btn-primary small" :disabled="deciding" @click="decide(true)">同意</button>
     </div>
+    <InputForm v-else-if="input" :id="input.approvalId" :key="input.approvalId" class="turn-form" :fields="input.fields" :purpose="input.purpose" />
     <div v-else-if="canBackground && turn" class="turn-actions quiet">
       <button type="button" class="turn-link" @click="emit('background', turn.id)">不等了，转到后台</button>
     </div>
@@ -475,6 +485,15 @@ function stepState(s: AgentStep): 'run' | 'ok' | 'fail' | 'none' {
   padding: 0 12px 10px 46px;
   font-size: 12px;
   color: var(--warn);
+}
+
+.turn-form {
+  padding: 2px 12px 12px 46px;
+}
+
+/* No pulse around a form being filled in. */
+.phase-waiting:focus-within {
+  animation: none;
 }
 
 .turn-actions-hint {

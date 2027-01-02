@@ -2,11 +2,13 @@
 // recorded cases, stop background work, and switch to the strong model for
 // planning.
 import type { HarnessKind } from '../../types.js';
+import type { RepoService } from '../git/service.js';
 import type { JobHandle, JobManager } from '../jobs.js';
 import type { AgentStore } from '../store.js';
 import type { SandboxBinding, SandboxOps } from '../subagent.js';
 import type { Conversation } from '../types.js';
 import type { ToolContext, ToolDef, ToolResult } from './registry.js';
+import { changesForModel, repoBrief } from './repo.js';
 import { checkReplay, compactReport, readQaReport, replayWork, subAgentWork } from './work.js';
 
 export { compactReport } from './work.js';
@@ -21,6 +23,8 @@ export interface BuiltinToolDeps {
   sandbox: SandboxOps;
   sandboxes: SandboxResolver;
   jobs: JobManager;
+  /** The conversation's code repository, when there can be one. */
+  repos?: Pick<RepoService, 'get' | 'changes' | 'touch'>;
   /** Work running longer than this moves to the background. 0: never. */
   backgroundAfterMs?: number;
 }
@@ -84,13 +88,14 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
   const runInSandbox: ToolDef = {
     name: 'run_in_sandbox',
     description:
-      '把需要动手的任务交给沙箱里的子 Agent：kind=qa 在右侧真实浏览器里测试页面（打开、点击、填表、截图、写测试报告、录制回放用例）；kind=code 改代码、跑测试。' +
+      '把需要动手的任务交给沙箱里的子 Agent：kind=qa 在右侧真实浏览器里测试页面（打开、点击、填表、截图、写测试报告、录制回放用例）；' +
+      'kind=code 看代码、改代码、跑测试和构建；kind=task 其它任何要动手的事（查网页资料、处理数据和文件、写脚本、写文档）。' +
       '子 Agent 看不到对话历史，task 要写清楚目标、范围和验收标准。闲聊、解释、追问报告不要用它。' +
       '结果里的 report 和 subAgentReply 是你转述的唯一依据。',
     parameters: {
       type: 'object',
       properties: {
-        kind: { type: 'string', enum: ['qa', 'code'], description: 'qa：浏览器测试；code：改代码或跑测试' },
+        kind: { type: 'string', enum: ['qa', 'code', 'task'], description: 'qa：浏览器测试；code：看代码、改代码、跑测试；task：其它要动手的事' },
         task: { type: 'string', description: '给子 Agent 的完整任务描述' },
         background: {
           type: 'boolean',
@@ -102,10 +107,10 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
     label: '子 Agent',
     icon: 'agent',
     risk: 'low',
-    target: (a) => (a.kind === 'code' ? '编码' : '浏览器测试'),
-    template: (a) => (a.kind === 'code' ? '交给编码子 Agent 处理' : '交给测试子 Agent 去浏览器里跑'),
+    target: (a) => (a.kind === 'code' ? '编码' : a.kind === 'task' ? '动手做' : '浏览器测试'),
+    template: (a) => (a.kind === 'code' ? '交给编码子 Agent 处理' : a.kind === 'task' ? '交给子 Agent 去做' : '交给测试子 Agent 去浏览器里跑'),
     async run(args, ctx) {
-      const kind = args.kind === 'code' ? 'code' : 'qa';
+      const kind = args.kind === 'code' || args.kind === 'task' ? args.kind : 'qa';
       const pref = ctx.prefs.harness as HarnessKind | undefined;
       const harness: HarnessKind = pref && HARNESSES.has(pref) ? pref : kind === 'code' ? 'codex' : 'claude';
       const binding = await sandboxes.resolve(ctx.conversation);
@@ -118,8 +123,18 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
         harness,
         target: kind === 'qa' ? targetKey(binding.targetUrl) : '',
         ctx,
-        run: (jobCtx, hooks) =>
-          subAgentWork({ store, sandbox, binding, kind, harness, model: ctx.prefs.model, task: String(args.task) }, jobCtx, hooks),
+        run: async (jobCtx, hooks) => {
+          const conv = ctx.conversation;
+          const repo = deps.repos?.get(conv.id);
+          const ready = repo?.state === 'ready' && repo.sandboxId === binding.sandboxId ? repo : null;
+          const task = ready ? `${String(args.task)}\n\n${repoBrief(ready)}` : String(args.task);
+          const result = await subAgentWork({ store, sandbox, binding, kind, harness, model: ctx.prefs.model, task }, jobCtx, hooks);
+          if (!ready || !deps.repos) return result;
+          // What the sub-agent really changed, next to what it says it changed.
+          const changed = await deps.repos.changes(conv).catch(() => null);
+          deps.repos.touch(conv.id);
+          return changed ? { ...result, content: { ...(result.content as Record<string, unknown>), repoChanges: changesForModel(changed, false) } } : result;
+        },
       });
       return settle(handle, ctx, { background: args.background === true, afterMs });
     },

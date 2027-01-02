@@ -362,9 +362,13 @@ func (b *Browser) clickOn(ctx context.Context, c *cdpConn, t Target, button stri
 
 // Type focuses the target (if given), optionally clears it, inserts text,
 // and optionally presses Enter.
-func (b *Browser) Type(ctx context.Context, t Target, text string, clear, submit bool) error {
+// private text is refused while a case is being recorded.
+func (b *Browser) Type(ctx context.Context, t Target, text string, clear, submit, private bool) error {
 	return b.with(ctx, func(c *cdpConn) error {
 		if b.rec != nil {
+			if private {
+				return errPrivateWhileRecording
+			}
 			b.recordDOM(ctx, c, "dom.type", t, &domTypeArgs{Text: text, Clear: clear, Submit: submit})
 		}
 		return b.typeOn(ctx, c, t, text, clear, submit)

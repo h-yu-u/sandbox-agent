@@ -64,6 +64,7 @@ function headlessContext(conversation: Conversation, signal: AbortSignal): ToolC
     endChildStep() {},
     useStrongModel() {},
     askApproval: async () => ({ approved: false, state: 'cancelled', note: '' }),
+    askInput: async () => ({ state: 'cancelled', values: {} }),
     backgroundRequested: new Promise(() => undefined),
     detach() {},
     finishStep() {},
@@ -160,6 +161,14 @@ export class JobManager {
         const res = await base.askApproval({ ...req, jobId: job.id, signal: controller.signal });
         awaitingUser = false;
         update({ headline: res.approved ? '你同意了，继续' : '没有获得同意' });
+        return res;
+      },
+      askInput: async (req) => {
+        awaitingUser = true;
+        update({ headline: `等你填写：${truncate(req.summary, 100)}` });
+        const res = await base.askInput({ ...req, jobId: job.id, signal: controller.signal });
+        awaitingUser = false;
+        update({ headline: res.state === 'approved' ? '你填好了，继续' : '没有填写，接着做别的' });
         return res;
       },
     };

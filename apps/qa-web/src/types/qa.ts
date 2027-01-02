@@ -61,6 +61,8 @@ export interface QaSession {
   sandboxId: string;
   vncUrl: string;
   apiUrl: string;
+  ideUrl?: string;
+  previewUrl?: string;
   harness: HarnessKind;
   model: string;
   harnessSessions: Partial<Record<HarnessKind, string>>;
