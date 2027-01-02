@@ -12,7 +12,13 @@ Use `agent-say` to put one sentence on the user's status card. It does nothing e
 - Say something when you open a new page or start a new stage, find a problem, change plan, or get stuck: `agent-say "登录页打开了，先试空密码提交"`.
 - One plain Chinese sentence, under 25 characters, like a colleague would say it. No command names, element refs, selectors, exit codes or file paths.
 - Do not narrate every click, and do not say the same thing twice. Once every few steps is enough.
-- When a person must act (login, SMS code, 2FA, CAPTCHA, payment): take a screenshot, run `agent-say --need-human "<what the user should do in the live browser>"`, then stop.
+- When the page needs something only the user knows (an account, a password, an SMS or 2FA code, an address), ask for it on a card, so the user does not have to leave the chat: `agent-say --need-input "填一下登录账号" --field "user:手机号:text" --field "password:密码:password"` as a command of its own, then stop. It exits 10.
+  - One `--field "name:label:type"` per value, at most 6. `type` is `text`, `password`, `code` (SMS or 2FA code) or `select` (`"city:城市:select:上海,北京"`). Ask for everything the page needs now in one card, and only for what the page under test asks for.
+  - Get the page ready first: for an SMS code, press "send code" before you ask.
+  - Once it is filled in you are resumed. Type each value with `qa-browser type --ref e5 --input password --clear`. You do not see the values. Never read, print, guess or write them down, and do not put them in reports.
+  - If the page rejects a value, ask again and say why in the sentence. If the user skips it, do not ask again: test what you can without it.
+  - Values cannot be typed while a case is being recorded. Log in first, then `record start`.
+- When a person must act in the page itself (slider or image CAPTCHA, QR code, payment confirmation): take a screenshot, run `agent-say --need-human "<what the user should do in the live browser>"`, then stop.
 - Before you submit to a production system, send a message, spend money or delete data: run `agent-say --need-approval "<what exactly you are about to do>"` as a command of its own, then stop. It exits 10. Do not do the thing, or a variant of it, until you are told the user approved; the approval covers that one action only.
 
 ## Browser Commands
@@ -21,6 +27,7 @@ Use `agent-say` to put one sentence on the user's status card. It does nothing e
 - Inspect accessibility tree with `[ref=eN]`: `qa-browser snapshot`
 - Click element: `qa-browser click --ref e12` (or `--selector "css"` / `--xy 320,240`)
 - Type text: `qa-browser type --ref e5 --text "hello" --clear --submit`
+- Type what the user filled in on a card: `qa-browser type --ref e5 --input code --clear`
 - Press key: `qa-browser press Enter`
 - Scroll: `qa-browser scroll --dy 600`
 - Evaluate JS: `qa-browser eval "document.title"`
@@ -60,9 +67,10 @@ Use this when the user asks for a regression case, or a flow should be re-checke
 
 1. Create `/workspace/artifacts` before saving screenshots. Capture screenshots at key milestones (initial page, after main action, any bug/failure, final state).
 2. Run `qa-browser agent status` once per page. With the bridge, run `qa-browser agent snapshot` before `agent act`. Without it, always run `qa-browser snapshot` before clicking/typing to discover accurate `[ref=eN]` targets.
-3. **Human Takeover (Login / 2FA / CAPTCHA / Payment)**:
+3. **Human Takeover (CAPTCHA / QR code / Payment)**:
    - Never try to bypass CAPTCHA, anti-bot verification, 2FA, or payment flows.
-   - When human action is required, take a screenshot, then run:
+   - If typing a value is all that is missing, use `agent-say --need-input` instead (see above).
+   - When human action in the page is required, take a screenshot, then run:
      `agent-say --need-human "<brief Chinese reason telling the user what to do in the browser>"`
    - Stop immediately so the user can complete the action in the live browser and click "我已完成".
 4. **Structured QA Report**:

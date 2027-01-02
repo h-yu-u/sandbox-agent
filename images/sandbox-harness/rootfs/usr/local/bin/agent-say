@@ -2,26 +2,35 @@
 # agent-say: tell the user, in one plain sentence, what you are doing.
 #
 #   agent-say "登录页打开了，先试空密码提交"
-#   agent-say --need-human "请在右侧浏览器完成短信验证，好了点“我已完成”"
+#   agent-say --need-input "填一下短信验证码" --field "code:短信验证码:code"
+#   agent-say --need-human "请在右侧浏览器拖一下滑块，好了点“我已完成”"
 #   agent-say --need-approval "在生产环境提交一笔 1 元的测试订单"
 #
 # It does nothing by itself: the main agent reads the call from the
 # harness's tool-call stream and shows the sentence on the user's status
-# card. --need-human turns the card to "等你处理"; --need-approval shows
-# 同意 and 拒绝 buttons. Stop working after either one.
+# card. --need-input puts a form on the card, one --field per value, as
+# name:label:type[:hint], where type is text, password, code or select (for
+# select the last part is the options, separated by commas). --need-human
+# turns the card to "等你处理"; --need-approval shows 同意 and 拒绝 buttons.
+# Stop working after any of the three.
 mode=say
 case "$1" in
   --need-human) mode=human; shift ;;
   --need-approval) mode=approval; shift ;;
+  --need-input) mode=input; shift ;;
 esac
 if [ -z "$*" ]; then
-  echo 'usage: agent-say [--need-human|--need-approval] "一句给用户看的人话"' >&2
+  echo 'usage: agent-say [--need-input|--need-human|--need-approval] "一句给用户看的人话" [--field "name:label:type"]...' >&2
   exit 2
 fi
 case "$mode" in
   human)
     echo "[NEED_HUMAN] $*"
     echo "已请用户接管。现在停下，等用户处理完再继续。"
+    ;;
+  input)
+    echo "已请用户填写。现在停下，用户填好后会让你继续，到时用 qa-browser type --input <name> 输入。"
+    exit 10
     ;;
   approval)
     echo "已请用户审批：$*"

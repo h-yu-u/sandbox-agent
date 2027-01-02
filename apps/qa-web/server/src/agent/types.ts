@@ -1,3 +1,4 @@
+import type { InputField } from '../core/harness.js';
 import type { HarnessKind } from '../types.js';
 
 export type ConversationKind = 'main' | 'side';
@@ -77,8 +78,11 @@ export interface TurnStatus {
   step: number;
   startedAt: string;
   elapsedMs: number;
-  /** Set while the turn waits for the user: to act in the live browser, or to approve something. */
-  waiting?: { kind: 'takeover'; reason: string } | { kind: 'approval'; reason: string; approvalId: string; risk: string };
+  /** Set while the turn waits for the user: to act in the live browser, to approve something, or to fill something in. */
+  waiting?:
+    | { kind: 'takeover'; reason: string }
+    | { kind: 'approval'; reason: string; approvalId: string; risk: string }
+    | { kind: 'input'; reason: string; approvalId: string; fields: InputField[] };
 }
 
 export interface Turn {
@@ -138,8 +142,10 @@ export interface Job {
   updatedAt: string;
 }
 
-export type ApprovalState = 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+/** For a form, approved means filled in, denied means skipped, and manual that the user does it in the browser instead. */
+export type ApprovalState = 'pending' | 'approved' | 'denied' | 'manual' | 'expired' | 'cancelled';
 
+/** Something only the user can settle: a yes or no, or a form to fill in. */
 export interface Approval {
   id: string;
   conversationId: string;
@@ -148,6 +154,9 @@ export interface Approval {
   summary: string;
   /** Why it needs a yes: what happens if it goes wrong. */
   risk: string;
+  kind: 'approval' | 'input';
+  /** What to fill in. What the user typed is never kept here. */
+  fields: InputField[];
   state: ApprovalState;
   /** What the user added when deciding. */
   note: string;

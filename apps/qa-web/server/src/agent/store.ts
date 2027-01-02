@@ -132,6 +132,8 @@ const ADDED_COLUMNS: [table: string, column: string, decl: string][] = [
   ['job', 'background', 'INTEGER NOT NULL DEFAULT 0'],
   ['job', 'headline', "TEXT NOT NULL DEFAULT ''"],
   ['job', 'target', "TEXT NOT NULL DEFAULT ''"],
+  ['approval', 'kind', "TEXT NOT NULL DEFAULT 'approval'"],
+  ['approval', 'fields', "TEXT NOT NULL DEFAULT '[]'"],
 ];
 
 type Row = Record<string, unknown>;
@@ -471,6 +473,8 @@ export class AgentStore {
       jobId: sn(r.job_id),
       summary: s(r.summary),
       risk: s(r.risk),
+      kind: r.kind === 'input' ? 'input' : 'approval',
+      fields: json<Approval['fields']>(r.fields, []),
       state: s(r.state) as Approval['state'],
       note: s(r.note),
       createdAt: s(r.created_at),
@@ -481,11 +485,11 @@ export class AgentStore {
   saveApproval(a: Approval): void {
     this.db
       .prepare(
-        `INSERT INTO approval (id, conversation_id, turn_id, job_id, summary, risk, state, note, created_at, decided_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `INSERT INTO approval (id, conversation_id, turn_id, job_id, summary, risk, kind, fields, state, note, created_at, decided_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET state = excluded.state, note = excluded.note, decided_at = excluded.decided_at`,
       )
-      .run(a.id, a.conversationId, a.turnId, a.jobId, a.summary, a.risk, a.state, a.note, a.createdAt, a.decidedAt);
+      .run(a.id, a.conversationId, a.turnId, a.jobId, a.summary, a.risk, a.kind, JSON.stringify(a.fields), a.state, a.note, a.createdAt, a.decidedAt);
   }
 
   getApproval(id: string): Approval | null {

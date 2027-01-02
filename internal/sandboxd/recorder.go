@@ -38,6 +38,10 @@ type recording struct {
 	start time.Time
 }
 
+// A case file keeps every typed text, so values the user gave in confidence
+// must not be typed while one is being recorded.
+var errPrivateWhileRecording = errors.New("a case is being recorded and would keep this value: stop the recording, type it, then record the rest")
+
 func (r *recording) add(s AgentStep) { r.steps = append(r.steps, s) }
 
 // recordedStep turns an executed step into a replayable one: when the agent

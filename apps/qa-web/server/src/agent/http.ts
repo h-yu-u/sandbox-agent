@@ -9,7 +9,8 @@
 //   POST   /api/turns/{id}/background          move its sandbox work to the background
 //   GET    /api/turns/{id}/steps               the turn's activity log
 //   GET    /api/inbox                          approvals, background work, memories, schedules
-//   POST   /api/approvals/{id}                 { decision: approve | deny, note? }
+//   POST   /api/approvals/{id}                 { decision: approve | deny, note? }; a form takes
+//                                              { decision: fill, values }, deny (skip) or manual
 //   POST   /api/jobs/{id}/stop
 //   GET, POST /api/memory, DELETE /api/memory/{id}
 //   GET, POST /api/schedules, PATCH, DELETE /api/schedules/{id}, POST /api/schedules/{id}/run
@@ -217,14 +218,22 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
     const approvalMatch = /^\/api\/approvals\/([^/]+)$/.exec(p);
     if (approvalMatch && method === 'POST') {
       const body = await readJsonBody(req);
-      if (body.decision !== 'approve' && body.decision !== 'deny') {
-        sendError(res, 400, 'decision must be approve or deny');
+      const id = decodeURIComponent(approvalMatch[1]);
+      const isForm = store.getApproval(id)?.kind === 'input';
+      const allowed = isForm ? ['fill', 'deny', 'manual'] : ['approve', 'deny'];
+      if (typeof body.decision !== 'string' || !allowed.includes(body.decision)) {
+        sendError(res, 400, `decision must be ${allowed.join(' or ')}`);
         return true;
       }
-      const id = decodeURIComponent(approvalMatch[1]);
       const note = typeof body.note === 'string' ? body.note.trim().slice(0, 500) : '';
-      const approval = approvals.decide(id, body.decision === 'approve', note);
-      if (approval) sendJson(res, 200, { approval });
+      const approval =
+        body.decision === 'fill'
+          ? approvals.fill(id, body.values)
+          : body.decision === 'manual'
+            ? approvals.takeOver(id)
+            : approvals.decide(id, body.decision === 'approve', note);
+      if (approval && 'error' in approval) sendError(res, 400, approval.error);
+      else if (approval) sendJson(res, 200, { approval });
       else if (store.getApproval(id)) sendError(res, 409, '这个请求已经处理过，或者过期了');
       else sendError(res, 404, `Approval not found: ${id}`);
       return true;

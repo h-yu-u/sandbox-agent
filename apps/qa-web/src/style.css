@@ -634,6 +634,24 @@ button:disabled {
   color: var(--warn);
 }
 
+/* a form needs room: its fields go under the title, and the strip may grow */
+.strip-row.form {
+  align-items: flex-start;
+}
+
+.strip-row.form > svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+.strip-form {
+  margin-top: 6px;
+}
+
+.work-strip:has(.strip-form) {
+  max-height: 56%;
+}
+
 .strip-main {
   flex: 1;
   min-width: 0;

@@ -24,6 +24,7 @@ const PATHS: Record<string, string> = {
   memory: 'M6 4h12a1 1 0 0 1 1 1v15l-7-4-7 4V5a1 1 0 0 1 1-1z',
   clock: 'M12 3a9 9 0 1 1 0 18a9 9 0 0 1 0-18zM12 7v5l3.5 2',
   layers: 'M12 3l9 5-9 5-9-5zM3 13l9 5 9-5',
+  edit: 'M4 20h4L19 9l-4-4L4 16zM13.5 6.5l4 4',
   shield: 'M12 3l7 3v5c0 4.6-3 8-7 10-4-2-7-5.4-7-10V6zM9 12l2 2 4-4',
 };
 

@@ -74,6 +74,12 @@ export class FakeSandbox {
     }
     return 0;
   }
+  /** Commands run to their end, with what came in on stdin. */
+  ran: { cmd: string; stdin?: string }[] = [];
+  async runCommand(_sb: string, cmd: string, opts: { stdin?: string } = {}) {
+    this.ran.push({ cmd, ...opts });
+    return { exitCode: 0, stdout: '' };
+  }
   async killProcess(_sb: string, p: string) {
     this.killed.push(p);
   }

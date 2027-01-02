@@ -3,6 +3,7 @@ package sandboxd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -290,8 +291,19 @@ func TestAgentBridgeEndToEnd(t *testing.T) {
 	if err := b.SetEnv(ctx, recEnv, false); err != nil {
 		t.Fatal(err)
 	}
+	search := Target{Selector: "#search"}
+	if err := b.Type(ctx, search, "s3cret", true, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := b.Eval(ctx, `document.querySelector("#search").value`); string(v) != `"s3cret"` {
+		t.Fatalf("private text not typed: %s", v)
+	}
 	if err := b.StartRecording(ctx, "load-items"); err != nil {
 		t.Fatal(err)
+	}
+	// A case file would keep what the user gave in confidence.
+	if err := b.Type(ctx, search, "s3cret", true, false, true); !errors.Is(err, errPrivateWhileRecording) {
+		t.Fatalf("private text while recording: %v", err)
 	}
 	if _, _, err := b.Goto(ctx, srv.URL+"/", 15*time.Second); err != nil {
 		t.Fatal(err)

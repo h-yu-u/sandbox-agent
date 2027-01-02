@@ -7,6 +7,7 @@ import type { HarnessKind, ModelOption, QaSession } from '../types/qa';
 import { HARNESS_OPTIONS, QUICK_SCENARIOS } from '../utils/qaHelpers';
 import { formatElapsed } from '../utils/agentHelpers';
 import AgentIcon from './AgentIcon.vue';
+import InputForm from './InputForm.vue';
 import AgentPanel from './AgentPanel.vue';
 import TurnStatusCard from './TurnStatusCard.vue';
 
@@ -184,7 +185,7 @@ watch(
           :class="{ active: showPanel }"
           :aria-expanded="showPanel"
           aria-controls="agent-panel"
-          title="审批、后台任务、记忆和定时"
+          title="等你处理的事、后台任务、记忆和定时"
           @click="togglePanel"
         >
           <AgentIcon name="layers" :size="15" />
@@ -311,14 +312,17 @@ watch(
     </div>
 
     <div v-if="approvals.length || jobs.length" class="work-strip">
-      <div v-for="a in approvals" :key="a.id" class="strip-row approval">
-        <AgentIcon name="shield" :size="14" />
+      <div v-for="a in approvals" :key="a.id" class="strip-row approval" :class="{ form: a.kind === 'input' }">
+        <AgentIcon :name="a.kind === 'input' ? 'edit' : 'shield'" :size="14" />
         <span class="strip-main">
           <span class="strip-title">{{ a.summary }}</span>
-          <span class="strip-sub">{{ a.risk || '后台任务在等你同意' }}</span>
+          <InputForm v-if="a.kind === 'input'" :id="a.id" class="strip-form" :fields="a.fields" />
+          <span v-else class="strip-sub">{{ a.risk || '后台任务在等你同意' }}</span>
         </span>
-        <button type="button" class="btn-secondary small" @click="emit('decide', a.id, false)">拒绝</button>
-        <button type="button" class="btn-primary small" @click="emit('decide', a.id, true)">同意</button>
+        <template v-if="a.kind !== 'input'">
+          <button type="button" class="btn-secondary small" @click="emit('decide', a.id, false)">拒绝</button>
+          <button type="button" class="btn-primary small" @click="emit('decide', a.id, true)">同意</button>
+        </template>
       </div>
       <div v-for="j in jobs" :key="j.id" class="strip-row">
         <span class="strip-spin" :class="{ still: j.state === 'queued' }" aria-hidden="true" />

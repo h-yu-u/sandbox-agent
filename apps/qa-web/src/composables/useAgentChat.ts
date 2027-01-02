@@ -64,7 +64,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
   const takeoverTurn = computed<TurnView | null>(() => {
     for (const item of [...items.value].reverse()) {
       const t = item.turn;
-      if (t && t.status?.phase === 'waiting' && t.status.waiting?.kind !== 'approval') return t;
+      if (t && t.status?.phase === 'waiting' && (t.status.waiting?.kind ?? 'takeover') === 'takeover') return t;
       if (item.users.length) return null;
     }
     return null;
@@ -74,10 +74,10 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     return status ? (status.waiting?.reason ?? status.headline) : null;
   });
 
-  /** Approvals the running turn's card does not show: background work asked for them. */
+  /** Approvals and forms the running turn's card does not show: background work asked for them. */
   const looseApprovals = computed<Approval[]>(() => {
     const waiting = runningTurnId.value ? turns.value[runningTurnId.value]?.status?.waiting : undefined;
-    const shown = waiting?.kind === 'approval' ? waiting.approvalId : null;
+    const shown = waiting && waiting.kind !== 'takeover' ? waiting.approvalId : null;
     return approvals.value.filter((a) => a.id !== shown);
   });
 

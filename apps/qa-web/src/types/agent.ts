@@ -48,7 +48,19 @@ export interface TurnStatus {
   step: number;
   startedAt: string;
   elapsedMs: number;
-  waiting?: { kind: 'takeover'; reason: string } | { kind: 'approval'; reason: string; approvalId: string; risk: string };
+  waiting?:
+    | { kind: 'takeover'; reason: string }
+    | { kind: 'approval'; reason: string; approvalId: string; risk: string }
+    | { kind: 'input'; reason: string; approvalId: string; fields: InputField[] };
+}
+
+/** One thing the user is asked to fill in. */
+export interface InputField {
+  name: string;
+  label: string;
+  type: 'text' | 'password' | 'code' | 'select';
+  hint?: string;
+  options?: string[];
 }
 
 export interface AgentTurn {
@@ -100,7 +112,10 @@ export interface Approval {
   turnId: string;
   summary: string;
   risk: string;
-  state: 'pending' | 'approved' | 'denied' | 'expired' | 'cancelled';
+  /** 'input' is a form to fill in: approved means filled in, denied skipped, manual done in the browser. */
+  kind: 'approval' | 'input';
+  fields: InputField[];
+  state: 'pending' | 'approved' | 'denied' | 'manual' | 'expired' | 'cancelled';
   note: string;
   createdAt: string;
   decidedAt: string | null;

@@ -149,7 +149,7 @@ export function assistantTools(deps: AssistantToolDeps): ToolDef[] {
     template: (a) => (typeof a.summary === 'string' ? a.summary : '请你确认一件事'),
     async run(args, ctx) {
       const a = await ctx.askApproval({ summary: String(args.summary), risk: typeof args.risk === 'string' ? args.risk : undefined });
-      const words = { approved: '用户同意了', denied: '用户拒绝了', expired: '等了很久没人回应', cancelled: '请求被取消了', pending: '' }[a.state];
+      const words = { approved: '用户同意了', denied: '用户拒绝了', expired: '等了很久没人回应', cancelled: '请求被取消了', manual: '', pending: '' }[a.state];
       return {
         ok: true,
         summary: a.note ? `${words}：${a.note}` : words,

@@ -2,14 +2,14 @@
 // sub-agent. Its tool calls become child steps, its `agent-say` calls become
 // the status headline, and its final text comes back to the main agent as
 // material: the sub-agent never talks to the user directly.
-import { buildHarnessCommand, buildPromptWithContext, parseHarnessJsonLine, type StepIcon } from '../core/harness.js';
+import { buildHarnessCommand, buildPromptWithContext, parseHarnessJsonLine, type InputAsk, type StepIcon } from '../core/harness.js';
 import type { SandboxClient } from '../services/sandboxClient.js';
 import type { HarnessKind } from '../types.js';
 import type { ToolContext } from './tools/registry.js';
 
 export type SandboxOps = Pick<
   SandboxClient,
-  'startProcess' | 'followProcessLogs' | 'killProcess' | 'readFileBytes' | 'deleteFile' | 'listFiles'
+  'startProcess' | 'followProcessLogs' | 'killProcess' | 'runCommand' | 'readFileBytes' | 'deleteFile' | 'listFiles'
 >;
 
 /** Where a conversation's sandbox work runs, and how to tell the QA session it is busy. */
@@ -32,10 +32,11 @@ export const CHIP_LABELS: Record<StepIcon, string> = {
 /** Repeated in every task, because a sub-agent forgets the SOP on long runs. */
 export const SUBAGENT_SPEAKING_RULES =
   '说话要求：进入新页面或新阶段、发现问题、改计划或卡住时，先运行 agent-say "一句人话" 告诉用户你在做什么，不写命令名。' +
-  '需要人工处理（登录、验证码、二次认证、支付）时运行 agent-say --need-human "要用户做什么"，然后停下。' +
+  '页面要填只有用户知道的内容（账号、密码、短信验证码、地址）时，先单独运行 agent-say --need-input "要填什么" --field "名字:标签:类型"（类型是 text、password、code 或 select，每项一个 --field），然后停下，用户填好后会让你继续。' +
+  '必须在页面里亲手操作的（滑块、图形验证码、扫码、支付确认）才运行 agent-say --need-human "要用户做什么"，然后停下。' +
   '向生产环境提交、发消息、花钱、删数据之前，先单独运行 agent-say --need-approval "要做什么"，然后停下，用户同意后会让你继续。';
 
-/** A sub-agent that asked for approval gets this long to stop by itself. */
+/** A sub-agent that asked for approval or for values gets this long to stop by itself. */
 const APPROVAL_GRACE_MS = 15_000;
 
 export interface SubAgentInput {
@@ -57,6 +58,8 @@ export interface SubAgentResult {
   needHuman?: string;
   /** It wants the user's approval for this, and stopped. */
   needApproval?: string;
+  /** It wants the user to fill these in, and stopped. */
+  needInput?: InputAsk;
   processId: string;
   errors: string[];
   stopped: boolean;
@@ -84,28 +87,28 @@ export async function runSubAgent(input: SubAgentInput): Promise<SubAgentResult>
   };
   ctx.signal.addEventListener('abort', onAbort, { once: true });
 
-  // Asking for approval only means something if the work really stops: a
+  // Asking the user only means something if the work really stops: a
   // sub-agent that goes on instead, or lingers, is killed. Its session
-  // survives, so it resumes once the user said yes.
+  // survives, so it resumes once the user answered.
   let graceTimer: NodeJS.Timeout | null = null;
-  let killedForApproval = false;
-  const holdForApproval = (): void => {
-    if (killedForApproval) return;
-    killedForApproval = true;
+  let held = false;
+  const holdForAnswer = (): void => {
+    if (held) return;
+    held = true;
     sandbox.killProcess(binding.sandboxId, proc.id).catch(() => undefined);
   };
 
   const handleLine = (line: string): void => {
     const parsed = parseHarnessJsonLine(harness, line);
-    if (result.needApproval) {
+    if (result.needApproval || result.needInput) {
       if (parsed.harnessSessionId) result.harnessSessionId = parsed.harnessSessionId;
       if (parsed.finalText) result.finalText = parsed.finalText;
-      if (parsed.steps.some((st) => st.kind === 'tool_call')) holdForApproval();
+      if (parsed.steps.some((st) => st.kind === 'tool_call')) holdForAnswer();
       return;
     }
     if (parsed.harnessSessionId) result.harnessSessionId = parsed.harnessSessionId;
     for (const say of parsed.says ?? []) {
-      if (say.needHuman || say.needApproval) continue;
+      if (say.needHuman || say.needApproval || say.fields) continue;
       ctx.say(say.text);
     }
     for (const st of parsed.steps) {
@@ -132,10 +135,12 @@ export async function runSubAgent(input: SubAgentInput): Promise<SubAgentResult>
       result.needHuman = parsed.needHumanReason;
       ctx.needHuman(parsed.needHumanReason);
     }
-    if (parsed.needApproval) {
-      result.needApproval = parsed.needApproval;
+    if (parsed.needApproval || parsed.needInput) {
+      // One question at a time: an approval first, the form can be asked for again.
+      if (parsed.needApproval) result.needApproval = parsed.needApproval;
+      else result.needInput = parsed.needInput;
       closeOpen(true);
-      graceTimer = setTimeout(holdForApproval, input.approvalGraceMs ?? APPROVAL_GRACE_MS);
+      graceTimer = setTimeout(holdForAnswer, input.approvalGraceMs ?? APPROVAL_GRACE_MS);
     }
     if (parsed.errorMessage) result.errors.push(parsed.errorMessage);
   };

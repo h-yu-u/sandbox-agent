@@ -52,6 +52,13 @@ export async function decideApproval(id: string, approve: boolean, note = ''): P
   return res.approval;
 }
 
+/** What the user does with a form: fill it in, skip it, or do it in the live browser. */
+export type InputAnswer = { decision: 'fill'; values: Record<string, string> } | { decision: 'deny' | 'manual' };
+
+export async function answerInput(id: string, answer: InputAnswer): Promise<void> {
+  await json(`/api/approvals/${enc(id)}`, { method: 'POST', body: JSON.stringify(answer) });
+}
+
 export async function stopJob(id: string): Promise<void> {
   await json(`/api/jobs/${enc(id)}/stop`, { method: 'POST' });
 }
