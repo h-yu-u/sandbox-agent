@@ -1,10 +1,12 @@
 // SQLite storage for conversations, messages, turns, steps and jobs. Uses
 // node:sqlite (Node 22.13+), so there is no native module to build. One file
 // is enough for a single BFF; a shared database can replace it later.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { GitConnection } from './git/connections.js';
+import type { Repo } from './git/service.js';
 import type {
   AgentMessage,
   AgentStep,
@@ -120,10 +122,12 @@ CREATE TABLE IF NOT EXISTS schedule (
   last_summary TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS repo (
-  conversation_id TEXT PRIMARY KEY,
+CREATE TABLE IF NOT EXISTS code_repo (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
   data TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS code_repo_conv ON code_repo (conversation_id);
 CREATE TABLE IF NOT EXISTS file (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL,
@@ -196,6 +200,7 @@ export class AgentStore {
       if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS job_conv ON job (conversation_id)');
+    this.moveOldRepos();
     const row = this.db.prepare('SELECT MAX(seq) AS m FROM step').get() as Row | undefined;
     this.stepSeq = Number(row?.m ?? 0) || 0;
     // A turn that was running when the BFF stopped cannot resume: close it.
@@ -269,7 +274,7 @@ export class AgentStore {
       this.db.prepare('DELETE FROM step WHERE turn_id = ?').run(s(t.id));
       this.db.prepare('DELETE FROM job WHERE turn_id = ?').run(s(t.id));
     }
-    for (const table of ['job', 'approval', 'schedule', 'repo', 'file']) {
+    for (const table of ['job', 'approval', 'schedule', 'code_repo', 'file']) {
       this.db.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`).run(id);
     }
     this.db.prepare('DELETE FROM turn WHERE conversation_id = ?').run(id);
@@ -279,23 +284,32 @@ export class AgentStore {
 
   // ---- code repositories ----
 
-  getRepo<T>(conversationId: string): T | null {
-    const row = this.db.prepare('SELECT data FROM repo WHERE conversation_id = ?').get(conversationId) as Row | undefined;
-    return row ? json<T | null>(row.data, null) : null;
+  /** The repositories of a conversation in the order they were added, or everyone's. */
+  listRepos(conversationId?: string): Repo[] {
+    const rows = conversationId
+      ? this.db.prepare('SELECT data FROM code_repo WHERE conversation_id = ? ORDER BY rowid').all(conversationId)
+      : this.db.prepare('SELECT data FROM code_repo ORDER BY rowid').all();
+    return (rows as Row[]).flatMap((r) => json<Repo | null>(r.data, null) ?? []);
   }
 
-  listRepos<T>(): T[] {
-    return (this.db.prepare('SELECT data FROM repo').all() as Row[]).map((r) => json<T | null>(r.data, null)).filter((r): r is T & {} => r !== null);
-  }
-
-  saveRepo(conversationId: string, data: unknown): void {
+  saveRepo(repo: Repo): void {
     this.db
-      .prepare('INSERT INTO repo (conversation_id, data) VALUES (?, ?) ON CONFLICT(conversation_id) DO UPDATE SET data = excluded.data')
-      .run(conversationId, JSON.stringify(data));
+      .prepare('INSERT INTO code_repo (id, conversation_id, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data')
+      .run(repo.id, repo.conversationId, JSON.stringify(repo));
   }
 
-  deleteRepo(conversationId: string): void {
-    this.db.prepare('DELETE FROM repo WHERE conversation_id = ?').run(conversationId);
+  deleteRepo(id: string): void {
+    this.db.prepare('DELETE FROM code_repo WHERE id = ?').run(id);
+  }
+
+  /** The first release knew one repository per conversation, in a table of its own. */
+  private moveOldRepos(): void {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo'").get()) return;
+    for (const r of this.db.prepare('SELECT data FROM repo').all() as Row[]) {
+      const repo = json<Repo | null>(r.data, null);
+      if (repo) this.saveRepo({ ...repo, id: `repo_${crypto.randomBytes(6).toString('hex')}`, pushedCommit: '' });
+    }
+    this.db.exec('DROP TABLE repo');
   }
 
   // ---- files the user gave ----

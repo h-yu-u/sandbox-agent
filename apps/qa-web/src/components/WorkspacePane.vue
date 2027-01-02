@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import type { QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
-import type { Changes, Repo } from '../types/agent';
+import { computed } from 'vue';
+import type { Repo, RepoChanges } from '../types/agent';
 import type { RightTab } from '../composables/useQaStudio';
 import ChangesPane from './ChangesPane.vue';
 import ReplayPane from './ReplayPane.vue';
 import ReportPane from './ReportPane.vue';
 
-defineProps<{
+const props = defineProps<{
   session: QaSession | null;
   activeTab: RightTab;
-  repo: Repo | null;
-  changes: Changes | null;
+  repos: Repo[];
+  changes: RepoChanges[] | null;
   isLoadingChanges: boolean;
   changesError: string | null;
   isRunning: boolean;
@@ -35,6 +36,8 @@ const emit = defineEmits<{
   runReplay: [input: { cases: string[]; repeat: number; mode: 'semantic' | 'interactive'; strict: boolean }];
   stopReplay: [];
 }>();
+
+const changedFiles = computed(() => (props.changes ?? []).reduce((n, c) => n + (c.changes?.files.length ?? 0), 0));
 </script>
 
 <template>
@@ -60,7 +63,7 @@ const emit = defineEmits<{
           @click="emit('switchTab', 'changes')"
         >
           改动
-          <span v-if="changes?.files.length" class="tab-badge info">{{ changes.files.length }}</span>
+          <span v-if="changedFiles" class="tab-badge info">{{ changedFiles }}</span>
         </button>
         <button
           type="button"
@@ -132,7 +135,7 @@ const emit = defineEmits<{
 
       <ChangesPane
         v-if="activeTab === 'changes'"
-        :repo="repo"
+        :repos="repos"
         :changes="changes"
         :loading="isLoadingChanges"
         :error="changesError"

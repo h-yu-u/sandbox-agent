@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentStep, Approval, Attachment, Changes, ConversationDetail, GitConnection, Inbox, Memory, Repo, Schedule } from '../types/agent';
+import type { AgentEvent, AgentStep, Approval, Attachment, ConversationDetail, GitConnection, Inbox, Memory, Repo, RepoChanges, Schedule } from '../types/agent';
 
 /** What the server answered instead. */
 export class ApiError extends Error {
@@ -95,17 +95,17 @@ export interface OpenRepoInput {
   username?: string;
 }
 
-/** Fetches a repository into the conversation's sandbox, or updates the one that is there. */
+/** Fetches a repository into the conversation's sandbox, or updates it when it is there. */
 export function openRepo(conversationId: string, input: OpenRepoInput): Promise<{ repo: Repo; note: string }> {
-  return json(`/api/conversations/${enc(conversationId)}/repo`, { method: 'POST', body: JSON.stringify(input) });
+  return json(`/api/conversations/${enc(conversationId)}/repos`, { method: 'POST', body: JSON.stringify(input) });
 }
 
-export async function removeRepo(conversationId: string): Promise<void> {
-  await json(`/api/conversations/${enc(conversationId)}/repo`, { method: 'DELETE' });
+export async function removeRepo(conversationId: string, repoId: string): Promise<void> {
+  await json(`/api/conversations/${enc(conversationId)}/repos/${enc(repoId)}`, { method: 'DELETE' });
 }
 
-export async function fetchChanges(conversationId: string): Promise<Changes | null> {
-  return (await json<{ changes: Changes | null }>(`/api/conversations/${enc(conversationId)}/changes`)).changes;
+export async function fetchChanges(conversationId: string): Promise<RepoChanges[]> {
+  return (await json<{ changes: RepoChanges[] }>(`/api/conversations/${enc(conversationId)}/changes`)).changes;
 }
 
 export async function fetchGitConnections(): Promise<GitConnection[]> {

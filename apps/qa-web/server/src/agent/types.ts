@@ -259,8 +259,8 @@ export type AgentEventBody =
   | { type: 'turn.end'; turnId: string; status: TurnState; stats: TurnStats; messageId: string | null; suggestion: Suggestion | null }
   | { type: 'job'; job: Job }
   | { type: 'approval'; approval: Approval }
-  /** The conversation's code repository was fetched, changed or removed. */
-  | { type: 'repo'; repo: Repo | null }
+  /** A code repository of the conversation was fetched, changed or removed: all of them as they are now. */
+  | { type: 'repos'; repos: Repo[] }
   /** Approvals, tasks, memories or schedules changed somewhere: refetch the inbox. */
   | { type: 'inbox' }
   /** Events were missed (restart, or too far behind): reload the conversation. */

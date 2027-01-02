@@ -10,8 +10,9 @@
 //   GET    /api/turns/{id}/steps               the turn's activity log
 //   POST   /api/conversations/{id}/files?name= upload a file (the body is the file); send its id with a message
 //   GET, DELETE /api/conversations/{id}/files/{fileId}   the original; take back one that was not sent
-//   GET, POST, DELETE /api/conversations/{id}/repo   its code repository: { url, branch?, token?, username? }
-//   GET    /api/conversations/{id}/changes     what changed in the repository, with the diff
+//   GET, POST /api/conversations/{id}/repos    its code repositories; fetch one: { url, branch?, token?, username? }
+//   DELETE /api/conversations/{id}/repos/{repoId}
+//   GET    /api/conversations/{id}/changes     what changed in each repository, with the diff
 //   GET    /api/git/connections                hosts with a saved token; DELETE /api/git/connections/{id}
 //   GET    /api/inbox                          approvals, background work, memories, schedules
 //   POST   /api/approvals/{id}                 { decision: approve | deny, note? }; a form takes
@@ -148,7 +149,7 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       }
     }
 
-    const convMatch = /^\/api\/conversations\/([^/]+)(?:(\/messages|\/events|\/repo|\/changes|\/files)(?:\/([^/]+))?)?$/.exec(p);
+    const convMatch = /^\/api\/conversations\/([^/]+)(?:(\/messages|\/events|\/repos|\/changes|\/files)(?:\/([^/]+))?)?$/.exec(p);
     if (convMatch) {
       const id = decodeURIComponent(convMatch[1]);
       const sub = convMatch[2] ?? '';
@@ -167,7 +168,7 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           live: live ? { ...live, steps: store.listSteps(live.turnId) } : null,
           jobs: jobs.active(conv.id).filter((j) => j.background),
           approvals: store.listApprovals({ conversationId: conv.id, pending: true }),
-          repo: deps.repos.get(conv.id),
+          repos: deps.repos.list(conv.id),
           lastEventId: hub.currentId(conv.id),
         });
         return true;
@@ -238,12 +239,12 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           return true;
         }
       }
-      if (sub === '/repo') {
-        if (method === 'GET') {
-          sendJson(res, 200, { repo: deps.repos.get(conv.id) });
+      if (sub === '/repos') {
+        if (!item && method === 'GET') {
+          sendJson(res, 200, { repos: deps.repos.list(conv.id) });
           return true;
         }
-        if (method === 'POST') {
+        if (!item && method === 'POST') {
           const body = await readJsonBody(req);
           const text = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() && v.length <= 2000 ? v.trim() : undefined);
           const out = await deps.repos.open(conv, { url: text(body.url) ?? '', branch: text(body.branch), token: text(body.token), username: text(body.username) });
@@ -252,14 +253,15 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           else sendJson(res, 422, { error: out.error, needToken: out.needToken ?? null });
           return true;
         }
-        if (method === 'DELETE') {
-          deps.repos.detach(conv.id);
-          sendJson(res, 200, { repo: null });
+        if (item && method === 'DELETE') {
+          if (deps.repos.detach(conv.id, item)) sendJson(res, 200, { deleted: item });
+          else sendError(res, 404, `Repository not found: ${item}`);
           return true;
         }
       }
       if (sub === '/changes' && method === 'GET') {
-        sendJson(res, 200, { changes: deps.repos.get(conv.id)?.state === 'ready' ? await deps.repos.changes(conv) : null });
+        const list = await deps.repos.changes(conv);
+        sendJson(res, 200, { changes: list.map((x) => ({ repoId: x.repo.id, changes: x.changes, error: x.error ?? null })) });
         return true;
       }
       if (sub === '/events' && method === 'GET') {

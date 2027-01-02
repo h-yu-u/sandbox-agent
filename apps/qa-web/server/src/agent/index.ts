@@ -156,7 +156,7 @@ export function createAgentService(opts: {
     workspace: new RepoWorkspace(sandbox),
     sandboxOf: async (conv) => (await resolver.resolve(conv)).sandboxId,
     busy: (conv) => jobs.active(conv.id).length > 0 || !!sessionOf(conv)?.runningProcessId,
-    onChange: (repo, conversationId) => hub.emit(conversationId, { type: 'repo', repo }),
+    onChange: (list, conversationId) => hub.emit(conversationId, { type: 'repos', repos: list }),
   });
 
   const files = new FileService({
@@ -236,19 +236,19 @@ export function createAgentService(opts: {
       } else {
         lines.push('- 需要动手时会自动准备一个沙箱。');
       }
-      const repo = repos.get(conv.id);
-      if (repo?.state === 'ready') {
-        const handed = repo.request
-          ? `，改动在 ${repo.request.kind} #${repo.request.number}（${repo.request.url}）`
-          : repo.pushed
-            ? `，改动推到了 ${repo.pushed} 分支`
-            : '';
-        lines.push(`- 代码仓库：${repo.path}（${repo.host}），在沙箱的 ${repo.dir}，基于 ${repo.baseBranch} 分支${handed}`);
-      } else if (repo?.state === 'cloning') {
-        lines.push(`- 正在拉代码仓库 ${repo.path}，还没拉完。`);
-      } else {
-        lines.push('- 没有代码仓库。用户给了仓库地址，或者要改某个仓库的代码时，用 repo_open 拉。');
+      const code = repos.list(conv.id);
+      for (const repo of code) {
+        if (repo.state === 'ready') {
+          const handed = repo.request
+            ? `，改动在 ${repo.request.kind} #${repo.request.number}（${repo.request.url}）`
+            : repo.pushed
+              ? `，改动推到了 ${repo.pushed} 分支`
+              : '';
+          lines.push(`- 代码仓库：${repo.path}（${repo.host}），在沙箱的 ${repo.dir}，基于 ${repo.baseBranch} 分支${handed}`);
+        } else if (repo.state === 'cloning') lines.push(`- 正在拉代码仓库 ${repo.path}，还没拉完。`);
+        else lines.push(`- 代码仓库 ${repo.path} 没拉下来：${repo.error}。用到它时再用 repo_open 试一次（${repo.url}）。`);
       }
+      if (!code.length) lines.push('- 没有代码仓库。用户给了仓库地址，或者要改某个仓库的代码时，用 repo_open 拉。');
       const sent = files.list(conv.id).filter((f) => f.messageId);
       if (sent.length) lines.push(`- 用户传过的文件（用 file_read 读）：${sent.slice(-20).map((f) => f.name).join('、')}`);
       const hosts = connections.list().map((c) => (c.account ? `${c.host}（${c.account}）` : c.host));

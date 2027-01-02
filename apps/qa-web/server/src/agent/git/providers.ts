@@ -63,8 +63,8 @@ async function call(h: GitHost, method: string, path: string, body?: Record<stri
   else headers.Authorization = `Bearer ${h.token}`;
   let payload = body;
   if (h.provider === 'gitee' || h.provider === 'gitcode') {
-    // These two document the token as a parameter.
-    if (body) payload = { ...body, access_token: h.token };
+    // These two document the token as a parameter, GitCode always in the address.
+    if (body && h.provider === 'gitee') payload = { ...body, access_token: h.token };
     else path += `${path.includes('?') ? '&' : '?'}access_token=${encodeURIComponent(h.token)}`;
   }
   const resp = await fetch(apiBase(h) + path, {
@@ -157,11 +157,15 @@ export interface OpenRequestInput {
   base: string;
 }
 
-/** Opens a pull request, or finds the one that is already open for the branch. */
-export async function openRequest(h: GitHost, input: OpenRequestInput): Promise<ChangeRequest | { error: string }> {
+function requestsAt(h: GitHost, path: string): string {
+  return h.provider === 'gitlab' ? `/projects/${encodeURIComponent(path)}/merge_requests` : `/repos/${path}/pulls`;
+}
+
+/** Opens a pull request, or finds the one that is already open for the branch. `created` tells which. */
+export async function openRequest(h: GitHost, input: OpenRequestInput): Promise<(ChangeRequest & { created: boolean }) | { error: string }> {
   if (h.provider === 'other') return { error: '不认识这个 Git 服务的接口' };
   const gitlab = h.provider === 'gitlab';
-  const at = gitlab ? `/projects/${encodeURIComponent(input.path)}/merge_requests` : `/repos/${input.path}/pulls`;
+  const at = requestsAt(h, input.path);
   try {
     const owner = input.path.split('/')[0];
     const query = gitlab
@@ -171,7 +175,7 @@ export async function openRequest(h: GitHost, input: OpenRequestInput): Promise<
     if (open.status === 200 && Array.isArray(open.body)) {
       const mine = open.body.find((r) => (str(field(r, 'head', 'ref')) || str(field(r, 'source_branch'))) === input.head);
       const found = mine ? request(mine) : null;
-      if (found) return found;
+      if (found) return { ...found, created: false };
     }
     const made = await call(
       h,
@@ -182,8 +186,20 @@ export async function openRequest(h: GitHost, input: OpenRequestInput): Promise<
         : { title: input.title, body: input.body, head: input.head, base: input.base },
     );
     const done = made.status >= 200 && made.status < 300 ? request(made.body) : null;
-    return done ?? { error: reason(made) };
+    return done ? { ...done, created: true } : { error: reason(made) };
   } catch (err) {
     return { error: err instanceof Error && err.name === 'TimeoutError' ? '等了 15 秒没有回应' : `连不上 ${h.host}` };
+  }
+}
+
+/** Changes the description of a request. False when the host did not take it. */
+export async function describeRequest(h: GitHost, input: { path: string; number: number; body: string }): Promise<boolean> {
+  if (h.provider === 'other') return false;
+  const at = `${requestsAt(h, input.path)}/${input.number}`;
+  try {
+    const r = await (h.provider === 'gitlab' ? call(h, 'PUT', at, { description: input.body }) : call(h, 'PATCH', at, { body: input.body }));
+    return r.status >= 200 && r.status < 300;
+  } catch {
+    return false;
   }
 }

@@ -24,8 +24,8 @@ export interface BuiltinToolDeps {
   sandbox: SandboxOps;
   sandboxes: SandboxResolver;
   jobs: JobManager;
-  /** The conversation's code repository, when there can be one. */
-  repos?: Pick<RepoService, 'get' | 'changes' | 'touch'>;
+  /** The conversation's code repositories, when there can be any. */
+  repos?: Pick<RepoService, 'ready' | 'changes' | 'touch'>;
   /** What the user uploaded. */
   files?: Pick<FileService, 'list'>;
   /** Work running longer than this moves to the background. 0: never. */
@@ -128,16 +128,15 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
         ctx,
         run: async (jobCtx, hooks) => {
           const conv = ctx.conversation;
-          const repo = deps.repos?.get(conv.id);
-          const ready = repo?.state === 'ready' && repo.sandboxId === binding.sandboxId ? repo : null;
+          const code = (deps.repos?.ready(conv.id) ?? []).filter((r) => r.sandboxId === binding.sandboxId);
           const files = (deps.files?.list(conv.id) ?? []).filter((f) => f.messageId && f.sandboxId === binding.sandboxId);
-          const task = [String(args.task), ready ? repoBrief(ready) : '', files.length ? fileBrief(files) : ''].filter(Boolean).join('\n\n');
+          const task = [String(args.task), code.length ? repoBrief(code) : '', files.length ? fileBrief(files) : ''].filter(Boolean).join('\n\n');
           const result = await subAgentWork({ store, sandbox, binding, kind, harness, model: ctx.prefs.model, task }, jobCtx, hooks);
-          if (!ready || !deps.repos) return result;
+          if (!code.length || !deps.repos) return result;
           // What the sub-agent really changed, next to what it says it changed.
-          const changed = await deps.repos.changes(conv).catch(() => null);
+          const changed = await deps.repos.changes(conv);
           deps.repos.touch(conv.id);
-          return changed ? { ...result, content: { ...(result.content as Record<string, unknown>), repoChanges: changesForModel(changed, false) } } : result;
+          return { ...result, content: { ...(result.content as Record<string, unknown>), repoChanges: changesForModel(changed, false) } };
         },
       });
       return settle(handle, ctx, { background: args.background === true, afterMs });

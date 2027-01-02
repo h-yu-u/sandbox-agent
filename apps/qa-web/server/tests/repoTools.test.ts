@@ -52,8 +52,8 @@ describe('the repository tools', () => {
 
     expect(JSON.parse(toolResult(kit))).toMatchObject({ ok: true, repo: 'team/shop', branch: 'main' });
     expect(kit.connections.token(server.host)).toBe(TOKEN);
-    expect(kit.repos.get('qa_1')).toMatchObject({ state: 'ready' });
-    expect(ofType(kit.events, 'repo').map((e) => e.repo?.state)).toContain('ready');
+    expect(kit.repos.list('qa_1')).toMatchObject([{ state: 'ready' }]);
+    expect(ofType(kit.events, 'repos').map((e) => e.repos[0]?.state)).toContain('ready');
     const everything = JSON.stringify([kit.model.calls, kit.events, kit.store.listMessages('qa_1'), kit.store.listApprovals(), local.cmds, local.out]);
     expect(everything).not.toContain(TOKEN);
     expect(everything).not.toContain('wrong-token');
@@ -81,7 +81,7 @@ describe('the repository tools', () => {
     await kit.runtime.postMessage('qa_1', '修').done;
     expect(kit.sandbox.cmds[0]).toContain(opened.repo.dir);
     expect(kit.sandbox.cmds[0]).toContain('不要推送');
-    expect(JSON.parse(toolResult(kit)).repoChanges).toMatchObject({ files: ['modified src/cart.ts +1 -3'], additions: 1, deletions: 3 });
+    expect(JSON.parse(toolResult(kit)).repoChanges).toMatchObject([{ repo: 'team/shop', files: ['modified src/cart.ts +1 -3'], additions: 1, deletions: 3 }]);
   });
 
   it('pushes only after the user agreed', async () => {
@@ -105,7 +105,34 @@ describe('the repository tools', () => {
     kit.approvals.decide((await pending(kit, 2)).id, true);
     await yes.done;
     expect(branches()).toContain('agent/keep-the-count-above-zero');
-    expect(JSON.parse(toolResult(kit))).toMatchObject({ ok: true, kind: 'PR', url: 'https://git.corp/team/shop/pulls/3', into: 'main' });
+    expect(JSON.parse(toolResult(kit))).toMatchObject({ ok: true, results: [{ repo: 'team/shop', kind: 'PR', url: 'https://git.corp/team/shop/pulls/3', into: 'main' }] });
+    expect(kit.described).toEqual([]);
+  });
+
+  it('hands over two repositories after one yes', async () => {
+    server.add('team/shop-api', 'orders.go', 'package api\n');
+    const args = { intent: '提交', title: '导出订单', body: '按日期导出。', repos: [{ name: 'shop-api', body: '新接口。' }, { name: 'shop' }] };
+    const kit = setup((_r, n) => (n === 1 ? toolCall('run_in_sandbox', { intent: '改', kind: 'code', task: '做导出' }) : n === 2 ? toolCall('repo_changes', { intent: '看看' }) : n === 3 ? toolCall('repo_deliver', args) : say('好。')), place());
+    const conv = kit.store.getConversation('qa_1')!;
+    const shop = await kit.repos.open(conv, { url, token: TOKEN });
+    const api = await kit.repos.open(conv, { url: `${server.url}/team/shop-api` });
+    if (!shop.ok || !api.ok) throw new Error('not opened');
+    fs.writeFileSync(path.join(shop.repo.dir, 'src/cart.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(path.join(api.repo.dir, 'orders.go'), 'package api // export\n');
+    const { done } = kit.runtime.postMessage('qa_1', '做完提交');
+    const card = await pending(kit);
+    expect(card.summary).toMatch(/^推 2 个仓库的改动：team\/shop-api 1 个文件（\+1 −1）/);
+    kit.approvals.decide(card.id, true);
+    await done;
+    expect(kit.store.listApprovals()).toHaveLength(1);
+    expect(kit.sandbox.cmds[0]).toContain(`- team/shop-api 在 ${api.repo.dir}`);
+    expect(kit.sandbox.cmds[0]).toContain('它们之间的接口');
+    const told = kit.model.calls.at(-1)!.messages.filter((m) => m.role === 'tool').map((m) => JSON.parse(String(m.content)));
+    expect(told[0].repoChanges.map((c: { repo: string }) => c.repo)).toEqual(['team/shop', 'team/shop-api']);
+    expect(told[1]).toMatchObject({ changed: [{ repo: 'team/shop', patchComplete: true }, { repo: 'team/shop-api', patchComplete: true }], unchanged: [] });
+    expect(told[2]).toMatchObject({ ok: true, results: [{ repo: 'team/shop-api', url: 'https://git.corp/team/shop-api/pulls/3' }, { repo: 'team/shop' }] });
+    expect(kit.described.map((d) => d.path)).toEqual(['team/shop-api', 'team/shop']);
+    expect(kit.described[0].body).toContain('新接口。');
   });
 
   it('serves the repository, its changes and the saved hosts', async () => {
@@ -127,19 +154,21 @@ describe('the repository tools', () => {
     };
     const at = '/api/conversations/qa_1';
     try {
-      expect((await call('GET', `${at}/changes`)).body).toEqual({ changes: null });
-      expect(await call('POST', `${at}/repo`, { url: 'nope' })).toMatchObject({ status: 422, body: { needToken: null } });
-      expect(await call('POST', `${at}/repo`, { url })).toMatchObject({ status: 422, body: { needToken: server.host } });
-      expect(await call('POST', `${at}/repo`, { url, token: TOKEN })).toMatchObject({ status: 200, body: { note: '拉好了', repo: { path: 'team/shop' } } });
-      expect((await call('GET', at)).body.repo).toMatchObject({ state: 'ready' });
-      fs.writeFileSync(path.join(kit.repos.get('qa_1')!.dir, 'new.ts'), 'x\n');
-      expect((await call('GET', `${at}/changes`)).body.changes).toMatchObject({ additions: 1, files: [{ path: 'new.ts', status: 'added' }] });
+      expect((await call('GET', `${at}/changes`)).body).toEqual({ changes: [] });
+      expect(await call('POST', `${at}/repos`, { url: 'nope' })).toMatchObject({ status: 422, body: { needToken: null } });
+      expect(await call('POST', `${at}/repos`, { url })).toMatchObject({ status: 422, body: { needToken: server.host } });
+      expect(await call('POST', `${at}/repos`, { url, token: TOKEN })).toMatchObject({ status: 200, body: { note: '拉好了', repo: { path: 'team/shop' } } });
+      expect((await call('GET', at)).body.repos).toMatchObject([{ state: 'ready' }]);
+      fs.writeFileSync(path.join(kit.repos.list('qa_1')[0].dir, 'new.ts'), 'x\n');
+      expect((await call('GET', `${at}/changes`)).body.changes).toMatchObject([{ repoId: kit.repos.list('qa_1')[0].id, changes: { additions: 1, files: [{ path: 'new.ts', status: 'added' }] }, error: null }]);
       const { connections } = (await call('GET', '/api/git/connections')).body;
       expect(connections).toMatchObject([{ host: server.host, account: 'yu' }]);
       expect((await call('DELETE', `/api/git/connections/${connections[0].id}`)).status).toBe(200);
       expect((await call('GET', '/api/git/connections')).body.connections).toEqual([]);
-      expect((await call('DELETE', `${at}/repo`)).body).toEqual({ repo: null });
-      expect((await call('GET', at)).body.repo).toBeNull();
+      const [{ id }] = (await call('GET', `${at}/repos`)).body.repos;
+      expect((await call('DELETE', `${at}/repos/${id}`)).body).toEqual({ deleted: id });
+      expect((await call('DELETE', `${at}/repos/${id}`)).status).toBe(404);
+      expect((await call('GET', at)).body.repos).toEqual([]);
     } finally {
       srv.closeAllConnections();
       srv.close();

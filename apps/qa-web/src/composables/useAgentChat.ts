@@ -16,7 +16,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
   const turns = ref<Record<string, TurnView>>({});
   const jobs = ref<Job[]>([]);
   const approvals = ref<Approval[]>([]);
-  const repo = ref<Repo | null>(null);
+  const repos = ref<Repo[]>([]);
   const runningTurnId = ref<string | null>(null);
   const sending = ref(false);
   const error = ref<string | null>(null);
@@ -86,7 +86,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     messages.value = d.messages;
     jobs.value = d.jobs;
     approvals.value = d.approvals;
-    repo.value = d.repo ?? null;
+    repos.value = d.repos;
     const next: Record<string, TurnView> = {};
     for (const t of d.turns) {
       next[t.id] = {
@@ -131,7 +131,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     turns.value = {};
     jobs.value = [];
     approvals.value = [];
-    repo.value = null;
+    repos.value = [];
     runningTurnId.value = null;
     sending.value = false;
     error.value = null;
@@ -246,8 +246,8 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
         approvals.value = ev.approval.state === 'pending' ? [...rest, ev.approval] : rest;
         break;
       }
-      case 'repo':
-        repo.value = ev.repo;
+      case 'repos':
+        repos.value = ev.repos;
         break;
       case 'inbox':
         options.onInbox?.();
@@ -356,7 +356,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     turns,
     items,
     jobs,
-    repo,
+    repos,
     looseApprovals,
     runningTurnId,
     isRunning,

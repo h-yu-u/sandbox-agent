@@ -23,7 +23,7 @@ const studio = useQaStudio();
         :inbox-error="studio.inbox.error.value"
         :pending-count="studio.inbox.pendingCount.value"
         :target-url="studio.targetUrlInput.value"
-        :repo="studio.repo.value"
+        :repos="studio.repos.value"
         :repo-panel-open="studio.repoPanelOpen.value"
         :open-repo="studio.openRepo"
         :harness="studio.selectedHarness.value"
@@ -66,7 +66,7 @@ const studio = useQaStudio();
       <WorkspacePane
         :session="studio.activeSession.value"
         :active-tab="studio.activeTab.value"
-        :repo="studio.repo.value"
+        :repos="studio.repos.value"
         :changes="studio.changes.value"
         :is-loading-changes="studio.isLoadingChanges.value"
         :changes-error="studio.changesError.value"

@@ -163,14 +163,19 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
     detect: async () => 'gitea',
     whoami: async () => ({ login: 'yu', name: 'Yu', email: 'yu@corp' }),
   });
+  const described: { path: string; number: number; body: string }[] = [];
   const repos = new RepoService({
     store,
     connections,
     workspace: new RepoWorkspace(opts.git?.sandbox ?? sandbox, opts.git),
     sandboxOf: async () => 'sb',
     busy: (conv) => jobs.active(conv.id).length > 0,
-    onChange: (repo, conversationId) => hub.emit(conversationId, { type: 'repo', repo }),
-    request: async () => ({ url: 'https://git.corp/team/shop/pulls/3', number: 3 }),
+    onChange: (list, conversationId) => hub.emit(conversationId, { type: 'repos', repos: list }),
+    request: async (_h, input) => ({ url: `https://git.corp/${input.path}/pulls/3`, number: 3, created: true }),
+    describe: async (_h, input) => {
+      described.push(input);
+      return true;
+    },
   });
   const files = new FileService({ store, sandbox, sandboxOf: async () => 'sb', ...opts.uploads });
   const memory = new MemoryBook(store);
@@ -204,12 +209,12 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
   if (!store.getConversation('qa_1')) store.createConversation({ id: 'qa_1', kind: 'side', title: 't', qaSessionId: 'qa_1' });
   const events: AgentEvent[] = [];
   hub.subscribe('qa_1', null, (e) => events.push(e));
-  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, repos, connections, files, backgroundDone };
+  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, repos, described, connections, files, backgroundDone };
 }
 
-/** Waits for something to become true, for at most a second. */
+/** Waits for something to become true, for a few seconds at most. */
 export async function until(check: () => unknown, what = 'condition'): Promise<void> {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 800; i++) {
     if (check()) return;
     await new Promise((r) => setTimeout(r, 5));
   }

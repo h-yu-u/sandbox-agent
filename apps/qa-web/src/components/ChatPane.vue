@@ -30,8 +30,8 @@ const props = defineProps<{
   inboxError: string | null;
   pendingCount: number;
   targetUrl: string;
-  /** The code repository of this conversation. */
-  repo: Repo | null;
+  /** The code repositories of this conversation. */
+  repos: Repo[];
   repoPanelOpen: boolean;
   openRepo: (input: OpenRepoInput) => Promise<string>;
   harness: HarnessKind;
@@ -57,7 +57,7 @@ const emit = defineEmits<{
   'update:draft': [value: string];
   'update:attachments': [value: SenderAttachment[]];
   'update:repoPanelOpen': [value: boolean];
-  removeRepo: [];
+  removeRepo: [id: string];
   selectSession: [id: string];
   createSession: [];
   deleteSession: [id: string];
@@ -111,11 +111,14 @@ function goTo(conversationId: string): void {
 }
 
 const repoLabel = computed(() => {
-  const r = props.repo;
-  if (!r) return '代码仓库';
-  if (r.state === 'cloning') return `正在拉 ${r.path}${r.progress ? ` ${r.progress}%` : ''}`;
-  return r.state === 'error' ? `${r.path} 没拉下来` : r.path;
+  const list = props.repos;
+  const moving = list.find((r) => r.state === 'cloning');
+  if (moving) return `正在拉 ${moving.path}${moving.progress ? ` ${moving.progress}%` : ''}`;
+  const broken = list.find((r) => r.state === 'error');
+  if (broken) return `${broken.path} 没拉下来`;
+  return list.length > 1 ? `${list.length} 个仓库` : (list[0]?.path ?? '代码仓库');
 });
+const repoState = computed(() => (['cloning', 'error', 'ready'] as const).find((s) => props.repos.some((r) => r.state === s)) ?? 'none');
 
 const lastKey = computed(() => props.items[props.items.length - 1]?.key ?? '');
 
@@ -243,9 +246,9 @@ watch(
       <button
         type="button"
         class="context-chip"
-        :class="[repo?.state ?? 'none', { active: repoPanelOpen }]"
+        :class="[repoState, { active: repoPanelOpen }]"
         :aria-expanded="repoPanelOpen"
-        :title="repo ? `${repo.host}/${repo.path}` : '要改代码时加一个仓库'"
+        :title="repos.length ? repos.map((r) => r.path).join('、') : '要改代码时加仓库，前端后端可以一起加'"
         @click="emit('update:repoPanelOpen', !repoPanelOpen)"
       >
         <AgentIcon name="git" :size="14" />
@@ -269,10 +272,10 @@ watch(
     <RepoPanel
       v-if="repoPanelOpen"
       :key="activeSession?.id ?? 'new'"
-      :repo="repo"
+      :repos="repos"
       :busy="isSandboxBusy"
       :open="openRepo"
-      @remove="emit('removeRepo')"
+      @remove="(id) => emit('removeRepo', id)"
       @close="emit('update:repoPanelOpen', false)"
     />
 

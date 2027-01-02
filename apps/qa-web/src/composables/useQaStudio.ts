@@ -1,7 +1,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import * as agentApi from '../services/agentApi';
 import * as api from '../services/qaApi';
-import type { Changes } from '../types/agent';
+import type { RepoChanges } from '../types/agent';
 import type { HarnessKind, HealthResponse, QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
 import { useAgentChat } from './useAgentChat';
 import { useInbox } from './useInbox';
@@ -25,7 +25,7 @@ export function useQaStudio() {
   const workspaceFiles = ref<WorkspaceFileEntry[]>([]);
   const replay = ref<ReplayOverview | null>(null);
   const replayOutput = ref('');
-  const changes = ref<Changes | null>(null);
+  const changes = ref<RepoChanges[] | null>(null);
   const isLoadingChanges = ref(false);
   const changesError = ref<string | null>(null);
   const repoPanelOpen = ref(false);
@@ -65,11 +65,13 @@ export function useQaStudio() {
 
   const uploads = useUploads(async () => (activeSession.value ?? (await createNewSession()))?.id ?? null);
 
+  const countFiles = (list: RepoChanges[] | null): number => (list ?? []).reduce((n, c) => n + (c.changes?.files.length ?? 0), 0);
+
   let changesSeq = 0;
   /** Reads what changed in the code. Quiet: a poll, which shows no spinner and no error. */
   async function refreshChanges(quiet = false): Promise<void> {
     const id = agent.conversationId.value;
-    if (!id || agent.repo.value?.state !== 'ready') {
+    if (!id || !agent.repos.value.some((r) => r.state === 'ready')) {
       changes.value = null;
       return;
     }
@@ -78,7 +80,7 @@ export function useQaStudio() {
     try {
       const next = await agentApi.fetchChanges(id);
       if (seq !== changesSeq || id !== agent.conversationId.value) return;
-      const first = !!next?.files.length && !!changes.value && !changes.value.files.length;
+      const first = countFiles(next) > 0 && !!changes.value && !countFiles(changes.value);
       changes.value = next;
       changesError.value = null;
       // The first change of a conversation brings its view to the front.
@@ -90,11 +92,11 @@ export function useQaStudio() {
     }
   }
 
-  // The server says so whenever the repository was fetched, worked on or pushed.
+  // The server says so whenever a repository was fetched, worked on or pushed.
   watch(
-    () => [agent.conversationId.value, agent.repo.value?.url, agent.repo.value?.state, agent.repo.value?.updatedAt].join(' '),
+    () => [agent.conversationId.value, ...agent.repos.value.filter((r) => r.state === 'ready').map((r) => `${r.id}@${r.updatedAt}`)].join(' '),
     (_now, before) => {
-      if (!before?.startsWith(`${agent.conversationId.value} `)) changes.value = null;
+      if (before?.split(' ')[0] !== String(agent.conversationId.value ?? '')) changes.value = null;
       void refreshChanges(!!changes.value);
     },
   );
@@ -107,16 +109,19 @@ export function useQaStudio() {
     const session = activeSession.value ?? (await createNewSession());
     if (!session) throw new Error(errorMessage.value ?? '创建沙箱失败');
     const res = await agentApi.openRepo(session.id, input);
-    if (agent.conversationId.value === session.id) agent.repo.value = res.repo;
+    if (agent.conversationId.value === session.id) {
+      const known = agent.repos.value.some((r) => r.id === res.repo.id);
+      agent.repos.value = known ? agent.repos.value.map((r) => (r.id === res.repo.id ? res.repo : r)) : [...agent.repos.value, res.repo];
+    }
     return res.note;
   }
 
-  async function removeRepo(): Promise<void> {
+  async function removeRepo(repoId: string): Promise<void> {
     const id = agent.conversationId.value;
     if (!id) return;
     try {
-      await agentApi.removeRepo(id);
-      if (agent.conversationId.value === id) agent.repo.value = null;
+      await agentApi.removeRepo(id, repoId);
+      if (agent.conversationId.value === id) agent.repos.value = agent.repos.value.filter((r) => r.id !== repoId);
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '移除失败';
     }
@@ -408,7 +413,7 @@ export function useQaStudio() {
     refreshReport,
     refreshFiles,
     switchRightTab,
-    repo: agent.repo,
+    repos: agent.repos,
     repoPanelOpen,
     openRepo,
     removeRepo,

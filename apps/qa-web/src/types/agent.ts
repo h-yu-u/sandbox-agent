@@ -136,8 +136,9 @@ export interface Approval {
   decidedAt: string | null;
 }
 
-/** The conversation's code repository, in its sandbox. */
+/** One of the conversation's code repositories, in its sandbox. */
 export interface Repo {
+  id: string;
   url: string;
   host: string;
   /** owner/repo */
@@ -146,6 +147,8 @@ export interface Repo {
   baseBranch: string;
   state: 'cloning' | 'ready' | 'error';
   error: string;
+  /** The host that wants a token, or another one. */
+  needToken?: string;
   /** How far the download is, in percent. */
   progress: number;
   /** The branch the change was pushed to, once it was. */
@@ -174,6 +177,13 @@ export interface Changes {
   commits: number;
   dirty: boolean;
   truncated: boolean;
+}
+
+/** What changed in one repository. `changes` is null when it could not be read. */
+export interface RepoChanges {
+  repoId: string;
+  changes: Changes | null;
+  error: string | null;
 }
 
 /** A Git host with a saved token. The token itself never comes back. */
@@ -235,7 +245,7 @@ export interface ConversationDetail {
   jobs: Job[];
   /** Approvals still waiting for the user. */
   approvals: Approval[];
-  repo: Repo | null;
+  repos: Repo[];
   lastEventId: string;
 }
 
@@ -256,7 +266,7 @@ export type AgentEvent = EventBase &
     | { type: 'message'; message: AgentMessage; clientId?: string }
     | { type: 'job'; job: Job }
     | { type: 'approval'; approval: Approval }
-    | { type: 'repo'; repo: Repo | null }
+    | { type: 'repos'; repos: Repo[] }
     | { type: 'inbox' }
     | ({ type: 'status' } & TurnStatus)
     | { type: 'step'; step: AgentStep }

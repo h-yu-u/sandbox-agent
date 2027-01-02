@@ -1,81 +1,94 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, ref } from 'vue';
 import * as api from '../services/agentApi';
 import type { GitConnection, Repo } from '../types/agent';
 import AgentIcon from './AgentIcon.vue';
 
-// The code repository of this conversation: any Git server, by address. A
-// token is asked for when the host wants one; it goes to the server once and
-// does not come back.
+// The code repositories of this conversation: any Git server, by address,
+// and as many as the work needs. A token is asked for when a host wants one;
+// it goes to the server once and does not come back.
 const props = defineProps<{
-  repo: Repo | null;
+  repos: Repo[];
   busy: boolean;
-  /** Fetches it. Starts a conversation first when there is none. */
+  /** Fetches one. Starts a conversation first when there is none. */
   open: (input: api.OpenRepoInput) => Promise<string>;
 }>();
-const emit = defineEmits<{ remove: []; close: [] }>();
+const emit = defineEmits<{ remove: [id: string]; close: [] }>();
+
+/** The row, or the form, something is going on in. */
+const NEW = 'new';
+interface Said {
+  error?: string;
+  note?: string;
+  /** The host that asked for a token. */
+  wantsToken?: string;
+}
 
 const form = ref({ url: '', branch: '', token: '', username: '' });
-const replacing = ref(false);
+const adding = ref(!props.repos.length);
 const more = ref(false);
-/** The host that asked for a token. */
-const wantsToken = ref('');
-const working = ref(false);
-const error = ref('');
-const note = ref('');
+const working = ref('');
+const said = ref<Record<string, Said>>({});
+const tokens = ref<Record<string, string>>({});
 const connections = ref<GitConnection[]>([]);
+const panel = ref<HTMLElement | null>(null);
 const urlBox = ref<HTMLInputElement | null>(null);
-const tokenBox = ref<HTMLInputElement | null>(null);
 
-const ready = computed(() => props.repo?.state === 'ready' && !replacing.value);
-const cloning = computed(() => working.value || props.repo?.state === 'cloning');
-const showToken = computed(() => more.value || !!wantsToken.value);
+const pulling = computed(() => !!working.value || props.repos.some((r) => r.state === 'cloning'));
+const wantsToken = (id: string, r?: Repo): string => said.value[id]?.wantsToken ?? (r?.state === 'error' ? (r.needToken ?? '') : '');
+const problem = (r: Repo): string => said.value[r.id]?.error ?? (r.state === 'error' ? r.error : '');
 
 async function loadConnections(): Promise<void> {
   connections.value = await api.fetchGitConnections().catch(() => []);
 }
 
-async function run(input: api.OpenRepoInput): Promise<void> {
-  if (working.value) return;
-  working.value = true;
-  error.value = '';
-  note.value = '';
+async function run(id: string, input: api.OpenRepoInput): Promise<boolean> {
+  if (working.value) return false;
+  working.value = id;
+  said.value = { ...said.value, [id]: {} };
   try {
-    note.value = await props.open(input);
-    form.value = { url: '', branch: '', token: '', username: '' };
-    wantsToken.value = '';
-    replacing.value = false;
+    const note = await props.open(input);
+    said.value = { ...said.value, [id]: { note } };
+    tokens.value = { ...tokens.value, [id]: '' };
     void loadConnections();
+    return true;
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '没拉下来，再试一次';
-    wantsToken.value = err instanceof api.ApiError && typeof err.body.needToken === 'string' ? err.body.needToken : '';
-    if (wantsToken.value) {
+    const wants = err instanceof api.ApiError && typeof err.body.needToken === 'string' ? err.body.needToken : '';
+    said.value = { ...said.value, [id]: { error: err instanceof Error ? err.message : '没拉下来，再试一次', wantsToken: wants } };
+    if (wants) {
+      tokens.value = { ...tokens.value, [id]: '' };
       form.value.token = '';
       // The box is there, and not disabled any more, after the next render.
-      void nextTick(() => tokenBox.value?.focus());
+      void nextTick(() => panel.value?.querySelector<HTMLInputElement>(`[data-token="${id}"]`)?.focus());
     }
+    return false;
   } finally {
-    working.value = false;
+    working.value = '';
   }
 }
 
-function submit(): void {
+async function submit(): Promise<void> {
   const f = form.value;
   if (!f.url.trim()) return;
-  void run({ url: f.url, branch: f.branch || undefined, token: f.token || undefined, username: f.username || undefined });
-}
-
-/** Brings the repository that is here up to date. */
-function update(): void {
-  if (!props.repo) return;
-  form.value.url = props.repo.url;
-  void run({ url: props.repo.url, token: form.value.token || undefined });
-}
-
-function startReplacing(): void {
-  replacing.value = true;
-  note.value = '';
+  const before = new Set(props.repos.map((r) => r.id));
+  if (!(await run(NEW, { url: f.url, branch: f.branch || undefined, token: f.token || undefined, username: f.username || undefined }))) return;
   form.value = { url: '', branch: '', token: '', username: '' };
+  more.value = false;
+  adding.value = false;
+  await nextTick();
+  // What was said belongs to the row that came of it.
+  const row = props.repos.find((r) => !before.has(r.id));
+  said.value = { ...said.value, [NEW]: {}, ...(row ? { [row.id]: { note: said.value[NEW]?.note } } : {}) };
+}
+
+/** Brings one that is here up to date, or tries again. */
+function update(r: Repo): void {
+  void run(r.id, { url: r.url, token: tokens.value[r.id] || undefined });
+}
+
+function startAdding(): void {
+  adding.value = true;
+  said.value = { ...said.value, [NEW]: {} };
   void nextTick(() => urlBox.value?.focus());
 }
 
@@ -85,50 +98,61 @@ async function forget(c: GitConnection): Promise<void> {
     await api.deleteGitConnection(c.id);
     connections.value = connections.value.filter((x) => x.id !== c.id);
   } catch (err) {
-    error.value = err instanceof Error ? err.message : '没删掉，再试一次';
+    said.value = { ...said.value, [NEW]: { error: err instanceof Error ? err.message : '没删掉，再试一次' } };
   }
 }
 
-watch(
-  () => props.repo?.state,
-  (state) => {
-    if (state === 'error' && !working.value) error.value = props.repo?.error ?? '';
-    if (state === 'error' && !form.value.url) form.value.url = props.repo?.url ?? '';
-  },
-  { immediate: true },
-);
-
 onMounted(() => {
   void loadConnections();
-  if (!ready.value) urlBox.value?.focus();
+  if (adding.value) urlBox.value?.focus();
 });
 </script>
 
 <template>
-  <section class="repo-panel" aria-label="代码仓库">
+  <section ref="panel" class="repo-panel" aria-label="代码仓库">
     <header class="repo-head">
       <h2>代码仓库</h2>
       <button type="button" class="repo-close" aria-label="收起" @click="emit('close')"><AgentIcon name="x" :size="14" /></button>
     </header>
 
-    <div v-if="ready && repo" class="repo-current">
-      <p class="repo-name">{{ repo.path }}</p>
-      <p class="repo-sub">{{ repo.host }} · 基于 {{ repo.baseBranch }}</p>
-      <p v-if="repo.request" class="repo-sub">
-        <a class="text-link" :href="repo.request.url" target="_blank" rel="noopener noreferrer">{{ repo.request.kind }} #{{ repo.request.number }} ↗</a>
-      </p>
-      <p v-else-if="repo.pushed" class="repo-sub">已推到 {{ repo.pushed }}</p>
-      <label v-if="wantsToken" class="repo-field">
-        <span>{{ wantsToken }} 的访问令牌</span>
-        <input ref="tokenBox" v-model="form.token" class="repo-box" type="password" autocomplete="new-password" maxlength="2000" />
-      </label>
-      <div class="repo-actions">
-        <button type="button" class="btn-secondary small" :disabled="cloning || busy" @click="update">{{ cloning ? '更新中…' : '拉最新代码' }}</button>
-        <button type="button" class="btn-ghost small" :disabled="cloning || busy" @click="startReplacing">换一个</button>
-        <button type="button" class="btn-ghost danger small" :disabled="cloning || busy" title="只是不再关联，沙箱里的文件还在" @click="emit('remove')">移除</button>
-      </div>
-    </div>
+    <ul v-if="repos.length" class="repo-list">
+      <li v-for="r in repos" :key="r.id" class="repo-row" :class="r.state">
+        <div class="repo-main">
+          <p class="repo-name">{{ r.path }}</p>
+          <p class="repo-sub">
+            {{ r.host }}<template v-if="r.baseBranch"> · {{ r.baseBranch }}</template>
+            <template v-if="r.request">
+              · <a class="text-link" :href="r.request.url" target="_blank" rel="noopener noreferrer">{{ r.request.kind }} #{{ r.request.number }} ↗</a>
+            </template>
+            <template v-else-if="r.pushed"> · 已推到 {{ r.pushed }}</template>
+          </p>
+        </div>
+        <div class="repo-actions">
+          <span v-if="r.state === 'cloning'" class="repo-state">正在拉{{ r.progress ? ` ${r.progress}%` : '…' }}</span>
+          <button v-else type="button" class="btn-ghost small" :disabled="pulling || busy" @click="update(r)">
+            {{ working === r.id ? '更新中…' : r.state === 'error' ? '再试一次' : '拉最新' }}
+          </button>
+          <button
+            type="button"
+            class="btn-ghost danger small"
+            :disabled="pulling || busy"
+            :aria-label="`移除 ${r.path}`"
+            title="只是不再关联，沙箱里的文件还在"
+            @click="emit('remove', r.id)"
+          >
+            移除
+          </button>
+        </div>
+        <label v-if="wantsToken(r.id, r)" class="repo-field repo-wide">
+          <span>{{ wantsToken(r.id, r) }} 的访问令牌</span>
+          <input v-model="tokens[r.id]" :data-token="r.id" class="repo-box" type="password" autocomplete="new-password" maxlength="2000" :disabled="pulling" @keydown.enter.prevent="update(r)" />
+        </label>
+        <p v-if="problem(r)" class="repo-error repo-wide" role="alert">{{ problem(r) }}</p>
+        <p v-else-if="said[r.id]?.note" class="repo-note repo-wide" role="status">{{ said[r.id]?.note }}</p>
+      </li>
+    </ul>
 
+    <button v-if="!adding" type="button" class="repo-add" :disabled="pulling || busy" @click="startAdding">+ 再加一个仓库</button>
     <form v-else class="repo-form" autocomplete="off" @submit.prevent="submit">
       <label class="repo-field">
         <span>仓库地址</span>
@@ -142,46 +166,43 @@ onMounted(() => {
           maxlength="500"
           autocapitalize="off"
           spellcheck="false"
-          :disabled="cloning"
+          :disabled="pulling"
         />
       </label>
-      <template v-if="showToken">
+      <template v-if="more || wantsToken(NEW)">
         <label class="repo-field">
-          <span>{{ wantsToken ? `${wantsToken} 的访问令牌` : '访问令牌' }}</span>
+          <span>{{ wantsToken(NEW) ? `${wantsToken(NEW)} 的访问令牌` : '访问令牌' }}</span>
           <input
-            ref="tokenBox"
             v-model="form.token"
+            :data-token="NEW"
             class="repo-box"
             type="password"
             autocomplete="new-password"
             placeholder="要能读写代码；公开仓库可以不填"
             maxlength="2000"
-            :disabled="cloning"
+            :disabled="pulling"
           />
         </label>
         <div v-if="more" class="repo-pair">
           <label class="repo-field">
             <span>分支</span>
-            <input v-model="form.branch" class="repo-box" type="text" placeholder="默认分支" maxlength="200" autocapitalize="off" spellcheck="false" :disabled="cloning" />
+            <input v-model="form.branch" class="repo-box" type="text" placeholder="默认分支" maxlength="200" autocapitalize="off" spellcheck="false" :disabled="pulling" />
           </label>
           <label class="repo-field">
             <span>用户名</span>
-            <input v-model="form.username" class="repo-box" type="text" placeholder="一般不用填" maxlength="200" autocapitalize="off" spellcheck="false" :disabled="cloning" />
+            <input v-model="form.username" class="repo-box" type="text" placeholder="一般不用填" maxlength="200" autocapitalize="off" spellcheck="false" :disabled="pulling" />
           </label>
         </div>
       </template>
+      <p v-if="said[NEW]?.error" class="repo-error" role="alert">{{ said[NEW]?.error }}</p>
       <div class="repo-actions">
-        <button type="submit" class="btn-primary small" :disabled="cloning || busy || !form.url.trim()">
-          {{ cloning ? (repo?.state === 'cloning' && repo.progress ? `正在拉 ${repo.progress}%` : '正在拉…') : '拉代码' }}
-        </button>
-        <button v-if="!more" type="button" class="repo-link" @click="more = true">{{ wantsToken ? '分支和用户名' : '令牌和分支' }}</button>
-        <button v-if="replacing" type="button" class="repo-link" @click="replacing = false">取消</button>
+        <button type="submit" class="btn-primary small" :disabled="pulling || busy || !form.url.trim()">{{ working === NEW ? '正在拉…' : '拉代码' }}</button>
+        <button v-if="!more" type="button" class="repo-link" @click="more = true">{{ wantsToken(NEW) ? '分支和用户名' : '令牌和分支' }}</button>
+        <button v-if="repos.length" type="button" class="repo-link" @click="adding = false">取消</button>
       </div>
-      <p class="repo-hint">GitHub、GitLab、Gitee、GitCode、Gitea 和自建的 Git 服务都行。令牌加密存在服务器上，不交给模型。</p>
+      <p class="repo-hint">GitHub、GitLab、Gitee、GitCode、Gitea 和自建的 Git 服务都行，前端后端分开的可以都加上。令牌加密存在服务器上，不交给模型。</p>
     </form>
 
-    <p v-if="error" class="repo-error" role="alert">{{ error }}</p>
-    <p v-else-if="note" class="repo-note" role="status">{{ note }}</p>
     <p v-if="busy" class="repo-note">Agent 正在用沙箱，等它做完再换代码。</p>
 
     <div v-if="connections.length" class="repo-tokens">
@@ -243,15 +264,61 @@ onMounted(() => {
   background: var(--surface-subtle);
 }
 
-.repo-form,
-.repo-current {
+.repo-form {
   display: flex;
   flex-direction: column;
   gap: 10px;
 }
 
-.repo-current {
-  gap: 4px;
+.repo-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.repo-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 9px 8px 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.repo-row.error {
+  border-color: #fecaca;
+}
+
+.repo-wide {
+  grid-column: 1 / -1;
+  padding-right: 4px;
+}
+
+.repo-state {
+  padding-right: 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.repo-add {
+  align-self: flex-start;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 13px;
+  color: var(--accent);
+  cursor: pointer;
+}
+
+.repo-add:disabled {
+  color: var(--text-muted);
+  cursor: default;
 }
 
 .repo-name,
@@ -267,7 +334,7 @@ onMounted(() => {
 }
 
 .repo-name {
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--text);
 }
@@ -316,9 +383,9 @@ onMounted(() => {
   gap: 6px 12px;
 }
 
-.repo-current .repo-actions {
-  margin-top: 6px;
-  gap: 6px;
+.repo-row .repo-actions {
+  flex-wrap: nowrap;
+  gap: 2px;
 }
 
 .repo-link {
