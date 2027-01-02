@@ -12,6 +12,7 @@ import type { SessionStore } from '../services/sessionStore.js';
 import type { QaSession } from '../types.js';
 import { ApprovalCenter } from './approvals.js';
 import { EventHub } from './events.js';
+import { FileService } from './files/service.js';
 import { GitConnections } from './git/connections.js';
 import { RepoService } from './git/service.js';
 import { SecretBox } from './git/secrets.js';
@@ -22,15 +23,20 @@ import { MemoryBook } from './memory.js';
 import { loadModelConfig } from './model/config.js';
 import { ModelRouter } from './model/router.js';
 import { AgentRuntime, formatDuration } from './runtime.js';
+import { ProjectBook } from './projects.js';
 import { Scheduler, type RunOutcome } from './scheduler.js';
+import { SpecBook, specLines } from './spec.js';
 import { AgentStore } from './store.js';
 import type { SandboxBinding, SandboxOps } from './subagent.js';
 import { assistantTools, formatWhen } from './tools/assistant.js';
 import { builtinTools, type SandboxResolver } from './tools/builtin.js';
+import { fileTools } from './tools/files.js';
 import { ToolRegistry, type ToolResult } from './tools/registry.js';
+import { projectTools } from './tools/project.js';
 import { repoTools } from './tools/repo.js';
+import { specTools } from './tools/spec.js';
 import { replayWork } from './tools/work.js';
-import type { Conversation, Job, Schedule, Suggestion } from './types.js';
+import type { Conversation, Job, Schedule, Spec, Suggestion } from './types.js';
 
 export interface AgentService {
   routes: AgentRouteHandler;
@@ -71,9 +77,15 @@ export function suggestSchedule(store: AgentStore, conv: Conversation, jobs: Job
   };
 }
 
+/** A plan that waits for a yes gets a button for it, when nothing in it is open. */
+export function suggestAgreement(spec: Spec | null): Suggestion | null {
+  if (spec?.state !== 'draft' || spec.questions.some((q) => !q.answer)) return null;
+  return { label: '就按这个做', prompt: '就按这个方案做。' };
+}
+
 export function createAgentService(opts: {
   cfg: AppConfig;
-  sandbox: SandboxOps & Pick<SandboxClient, 'createSandbox' | 'waitSandboxReady'>;
+  sandbox: SandboxOps & Pick<SandboxClient, 'createSandbox' | 'waitSandboxReady' | 'writeFile'>;
   sessions: SessionStore;
   env?: NodeJS.ProcessEnv;
   dbFile?: string;
@@ -154,9 +166,29 @@ export function createAgentService(opts: {
     workspace: new RepoWorkspace(sandbox),
     sandboxOf: async (conv) => (await resolver.resolve(conv)).sandboxId,
     busy: (conv) => jobs.active(conv.id).length > 0 || !!sessionOf(conv)?.runningProcessId,
-    onChange: (repo, conversationId) => hub.emit(conversationId, { type: 'repo', repo }),
+    onChange: (list, conversationId) => hub.emit(conversationId, { type: 'repos', repos: list }),
   });
 
+  const files = new FileService({
+    store,
+    sandbox,
+    sandboxOf: async (conv) => (await resolver.resolve(conv)).sandboxId,
+    maxBytes: envMs(env.AGENT_UPLOAD_MAX_MB, 50) * 1024 * 1024,
+  });
+
+  const projects = new ProjectBook({
+    store,
+    openAll: (conv, list) => repos.openAll(conv, list),
+    setTargetUrl(conv, url) {
+      const session = sessionOf(conv);
+      if (!session || session.targetUrl === url) return;
+      session.targetUrl = url;
+      sessions.set(session);
+    },
+    onChange: (project, conversationId) => hub.emit(conversationId, { type: 'project', project }),
+  });
+
+  const specs = new SpecBook(store, (spec, conversationId) => hub.emit(conversationId, { type: 'spec', spec }));
   const memory = new MemoryBook(store, inboxChanged);
 
   async function runSchedule(s: Schedule): Promise<RunOutcome> {
@@ -203,8 +235,11 @@ export function createAgentService(opts: {
   const scheduler = new Scheduler(store, runSchedule, { timezone: env.AGENT_TIMEZONE, onChange: inboxChanged });
 
   const tools = new ToolRegistry().register(
-    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, repos, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
+    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, repos, files, specs, projects, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
+    ...fileTools({ files }),
+    ...specTools({ specs }),
     ...repoTools({ repos, connections }),
+    ...projectTools({ projects, repos, targetUrl }),
     ...assistantTools({ store, memory, scheduler, targetUrl }),
   );
 
@@ -226,19 +261,27 @@ export function createAgentService(opts: {
       } else {
         lines.push('- 需要动手时会自动准备一个沙箱。');
       }
-      const repo = repos.get(conv.id);
-      if (repo?.state === 'ready') {
-        const handed = repo.request
-          ? `，改动在 ${repo.request.kind} #${repo.request.number}（${repo.request.url}）`
-          : repo.pushed
-            ? `，改动推到了 ${repo.pushed} 分支`
-            : '';
-        lines.push(`- 代码仓库：${repo.path}（${repo.host}），在沙箱的 ${repo.dir}，基于 ${repo.baseBranch} 分支${handed}`);
-      } else if (repo?.state === 'cloning') {
-        lines.push(`- 正在拉代码仓库 ${repo.path}，还没拉完。`);
-      } else {
-        lines.push('- 没有代码仓库。用户给了仓库地址，或者要改某个仓库的代码时，用 repo_open 拉。');
+      const project = projects.of(conv.id);
+      if (project) lines.push(`- 项目：${project.name}${project.notes ? `。用户写的说明：${project.notes.replace(/\s*\n\s*/g, '；').slice(0, 1200)}` : ''}`);
+      const code = repos.list(conv.id);
+      for (const repo of code) {
+        if (repo.state === 'ready') {
+          const handed = repo.request
+            ? `，改动在 ${repo.request.kind} #${repo.request.number}（${repo.request.url}）`
+            : repo.pushed
+              ? `，改动推到了 ${repo.pushed} 分支`
+              : '';
+          lines.push(`- 代码仓库：${repo.path}（${repo.host}），在沙箱的 ${repo.dir}，基于 ${repo.baseBranch} 分支${handed}`);
+        } else if (repo.state === 'cloning') lines.push(`- 正在拉代码仓库 ${repo.path}，还没拉完。`);
+        else lines.push(`- 代码仓库 ${repo.path} 没拉下来：${repo.error}。用到它时再用 repo_open 试一次（${repo.url}）。`);
       }
+      if (!code.length) lines.push('- 没有代码仓库。用户给了仓库地址，或者要改某个仓库的代码时，用 repo_open 拉。');
+      const saved = project ? [] : projects.list().slice(0, 20);
+      if (saved.length) lines.push(`- 存过的项目（用 project_open 打开）：${saved.map((p) => p.name).join('、')}`);
+      const sent = files.list(conv.id).filter((f) => f.messageId);
+      if (sent.length) lines.push(`- 用户传过的文件（用 file_read 读）：${sent.slice(-20).map((f) => f.name).join('、')}`);
+      const spec = specs.get(conv.id);
+      if (spec) lines.push(...specLines(spec));
       const hosts = connections.list().map((c) => (c.account ? `${c.host}（${c.account}）` : c.host));
       if (hosts.length) lines.push(`- 已经存了访问令牌的 Git 服务：${hosts.join('、')}`);
       for (const j of jobs.active(conv.id)) {
@@ -257,7 +300,7 @@ export function createAgentService(opts: {
       const session = sessionOf(conv);
       return session ? { harness: session.harness, model: session.model || undefined } : {};
     },
-    suggest: (conv, done) => suggestSchedule(store, conv, done),
+    suggest: (conv, done) => suggestAgreement(specs.get(conv.id)) ?? suggestSchedule(store, conv, done),
   });
 
   const routes = createAgentRoutes({
@@ -271,6 +314,9 @@ export function createAgentService(opts: {
     scheduler,
     repos,
     connections,
+    files,
+    specs,
+    projects,
     qaSession: (id) => sessions.get(id),
     onMessage(conv, prefs) {
       const session = sessionOf(conv);

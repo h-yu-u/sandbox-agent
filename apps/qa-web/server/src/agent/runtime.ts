@@ -17,11 +17,12 @@ import type { LlmMessage, LlmToolCall, ModelRequest, ModelRole } from './model/t
 import { ReplyFilter } from './reply.js';
 import { StatusGate, type StatusGateOptions } from './status.js';
 import { AgentStore, EMPTY_STATS } from './store.js';
-import { summarizeIfLong, type SummaryLimits } from './summary.js';
+import { messageText, summarizeIfLong, type SummaryLimits } from './summary.js';
 import { validateArgs, type ToolContext, type ToolRegistry } from './tools/registry.js';
 import type {
   AgentMessage,
   AgentStep,
+  Attachment,
   Conversation,
   Job,
   MessageKind,
@@ -106,6 +107,8 @@ interface LiveTurn {
   reply: string;
   steps: number;
   useStrong: boolean;
+  /** Set when a tool ended the work of this turn: what the last words should be about. */
+  wrapUp: string | null;
   waiting: string | null;
   lastChildLabel: string | null;
   quietTimer: NodeJS.Timeout | null;
@@ -235,15 +238,15 @@ export class AgentRuntime {
    * Takes a user message and returns at once. It starts a turn, or joins the
    * running one; either way it reports through the event hub.
    */
-  postMessage(conversationId: string, content: string, prefs: TurnPrefs = {}, clientId?: string): PostedMessage {
+  postMessage(conversationId: string, content: string, prefs: TurnPrefs = {}, clientId?: string, attachments: Attachment[] = []): PostedMessage {
     const conv = this.deps.store.getConversation(conversationId);
     if (!conv) throw new Error(`conversation not found: ${conversationId}`);
     this.lastPrefs.set(conversationId, prefs);
     const running = this.liveIn(conversationId);
     if (running) {
       // The code the card asks for, typed into the chat instead: it fills in the form, and is not kept.
-      const code = this.codeField(running, content);
-      const message = this.addMessage(running.id, conversationId, 'user', 'interject', code ? `${code.label} ••••••` : content);
+      const code = attachments.length ? null : this.codeField(running, content);
+      const message = this.addMessage(running.id, conversationId, 'user', 'interject', code ? `${code.label} ••••••` : content, attachments);
       this.deps.hub.emit(conversationId, { type: 'message', message, ...(clientId ? { clientId } : {}) });
       if (code && running.approvalId) {
         this.deps.approvals.fill(running.approvalId, { [code.name]: content.trim() });
@@ -255,7 +258,7 @@ export class AgentRuntime {
       return { turnId: running.id, userMessageId: message.id, interjected: true, done };
     }
     const turnId = newId('turn');
-    const message = this.addMessage(turnId, conversationId, 'user', 'chat', content);
+    const message = this.addMessage(turnId, conversationId, 'user', 'chat', content, attachments);
     const done = this.startTurn(turnId, conv, {
       trigger: 'user',
       label: null,
@@ -300,8 +303,8 @@ export class AgentRuntime {
     return this.lastPrefs.get(conv.id) ?? this.deps.defaultPrefs?.(conv) ?? {};
   }
 
-  private addMessage(turnId: string | null, conversationId: string, role: AgentMessage['role'], kind: MessageKind, content: string): AgentMessage {
-    const message: AgentMessage = { id: newId('msg'), conversationId, turnId, role, kind, content, createdAt: new Date().toISOString() };
+  private addMessage(turnId: string | null, conversationId: string, role: AgentMessage['role'], kind: MessageKind, content: string, attachments: Attachment[] = []): AgentMessage {
+    const message: AgentMessage = { id: newId('msg'), conversationId, turnId, role, kind, content, attachments, createdAt: new Date().toISOString() };
     this.deps.store.addMessage(message);
     return message;
   }
@@ -332,12 +335,13 @@ export class AgentRuntime {
     const lt: LiveTurn = {
       id: turnId,
       conversationId,
-      request: spec.message?.content ?? spec.label ?? '',
+      request: spec.message ? messageText(spec.message) : (spec.label ?? ''),
       gate,
       controller: new AbortController(),
       reply: '',
       steps: 0,
       useStrong: false,
+      wrapUp: null,
       waiting: spec.waiting ?? null,
       lastChildLabel: null,
       quietTimer: null,
@@ -399,7 +403,7 @@ export class AgentRuntime {
       trigger: 'user',
       label: null,
       message: moved[0],
-      prompt: `刚才你干活时我补充的，现在处理：${moved.map((m) => m.content).join('\n')}`,
+      prompt: `刚才你干活时我补充的，现在处理：${moved.map(messageText).join('\n')}`,
       prefs: this.prefsFor(conv),
       headline: '接着处理你刚才的补充',
     });
@@ -426,7 +430,7 @@ export class AgentRuntime {
       if (!text || !store.getConversation(conv.id)) return;
       hub.emit(conv.id, { type: 'message', message: this.addMessage(lt.id, conv.id, 'assistant', 'aside', text) });
     };
-    const quick = quickIntent(message.content);
+    const quick = message.attachments.length ? null : quickIntent(message.content);
     const asked = lt.approvalId && approvals.isWaiting(lt.approvalId) ? store.getApproval(lt.approvalId) : null;
     // A plain yes or no answers the approval on the card. Anything longer never counts as a yes.
     if (asked && (quick === 'yes' || quick === 'no')) {
@@ -443,7 +447,7 @@ export class AgentRuntime {
             headline: lt.gate.snapshot.headline,
             elapsed: formatDuration(lt.gate.snapshot.elapsedMs),
             steps: store.listSteps(lt.id),
-            text: message.content,
+            text: messageText(message),
             waitingFor: asked ? `${asked.kind === 'input' ? '正在等用户在卡片里填写' : '正在等用户同意'}：${asked.summary}` : undefined,
           });
     switch (verdict.kind) {
@@ -474,8 +478,8 @@ export class AgentRuntime {
       addNote(
         messages,
         redirect
-          ? `用户改了方向：“${message.content}”。放下原来的做法，按这个继续。`
-          : `用户在你干活时补充：“${message.content}”。把它算进接下来的安排；要子 Agent 做的，再派一次活，它会接着上次的会话。`,
+          ? `用户改了方向：“${messageText(message)}”。放下原来的做法，按这个继续。`
+          : `用户在你干活时补充：“${messageText(message)}”。把它算进接下来的安排；要子 Agent 做的，再派一次活，它会接着上次的会话。`,
       );
     }
   }
@@ -500,10 +504,11 @@ export class AgentRuntime {
   private history(conv: Conversation): LlmMessage[] {
     const out: LlmMessage[] = [];
     for (const m of this.deps.store.messagesAfter(conv.id, conv.summaryUpTo).slice(-this.historyMessages)) {
-      if (!m.content.trim()) continue;
+      const text = messageText(m);
+      if (!text) continue;
       const last = out[out.length - 1];
-      if (last && last.role === m.role) last.content = `${last.content}\n\n${m.content}`;
-      else out.push({ role: m.role, content: m.content });
+      if (last && last.role === m.role) last.content = `${last.content}\n\n${text}`;
+      else out.push({ role: m.role, content: text });
     }
     return out;
   }
@@ -561,11 +566,15 @@ export class AgentRuntime {
 
     try {
       for (;;) {
+        // The user said something meanwhile: that may well need tools again.
+        if (lt.inbox.length) lt.wrapUp = null;
         this.drainInbox(lt, messages);
         const overBudget = stats.tokens.input + stats.tokens.output > this.turnTokens;
-        const allowTools = stats.toolCalls < this.maxToolCalls && !overBudget && !lt.waiting;
+        const allowTools = stats.toolCalls < this.maxToolCalls && !overBudget && !lt.waiting && !lt.wrapUp;
         if (lt.waiting) {
           addNote(messages, `子 Agent 停下来等用户处理：${lt.waiting}。不要再调用工具，用一两句话告诉用户要在右侧浏览器里做什么，做完点“我已完成”。`);
+        } else if (lt.wrapUp) {
+          addNote(messages, lt.wrapUp);
         } else if (!allowTools) {
           addNote(messages, `本轮${overBudget ? ' token 预算已用完' : '工具调用次数已到上限'}。不要再调用工具，直接用一两句话告诉用户做到哪一步了、还差什么。`);
         }
@@ -705,6 +714,8 @@ export class AgentRuntime {
     if (lt.inbox.some((i) => i.redirect)) {
       return { content: JSON.stringify({ ok: false, skipped: true, reason: '用户刚改了方向，这一步没有执行。' }), ok: true };
     }
+    // Asked for in the same breath as the thing the turn now waits for.
+    if (lt.wrapUp) return { content: JSON.stringify({ ok: false, skipped: true, reason: '这一轮到此为止，这一步没有执行。' }), ok: true };
 
     const intent = typeof args.intent === 'string' ? truncate(args.intent.trim(), 40) : '';
     const headline = intent || def.template(args);
@@ -804,12 +815,16 @@ export class AgentRuntime {
       useStrongModel: () => {
         lt.useStrong = true;
       },
+      wrapUp: (note) => {
+        lt.wrapUp = note;
+      },
       askApproval: async (req) => {
         const { approval, settled } = this.deps.approvals.request({
           conversationId: conv.id,
           turnId: lt.id,
           jobId: req.jobId ?? null,
-          summary: truncate(req.summary.trim(), 300),
+          // Long enough for a list of repositories: nobody can agree to what is cut off.
+          summary: truncate(req.summary.trim(), 2000),
           risk: truncate(req.risk?.trim() ?? '', 300),
           signal: req.signal ?? signal,
         });

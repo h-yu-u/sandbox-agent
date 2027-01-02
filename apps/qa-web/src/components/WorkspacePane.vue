@@ -1,16 +1,22 @@
 <script setup lang="ts">
 import type { QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
-import type { Changes, Repo } from '../types/agent';
+import { computed } from 'vue';
+import type { Repo, RepoChanges, Spec } from '../types/agent';
 import type { RightTab } from '../composables/useQaStudio';
 import ChangesPane from './ChangesPane.vue';
 import ReplayPane from './ReplayPane.vue';
 import ReportPane from './ReportPane.vue';
+import SpecPane from './SpecPane.vue';
+import { specBadge } from '../utils/agentHelpers';
 
-defineProps<{
+const props = defineProps<{
   session: QaSession | null;
   activeTab: RightTab;
-  repo: Repo | null;
-  changes: Changes | null;
+  repos: Repo[];
+  /** The plan, when there is one. */
+  spec: Spec | null;
+  isAgreeing: boolean;
+  changes: RepoChanges[] | null;
   isLoadingChanges: boolean;
   changesError: string | null;
   isRunning: boolean;
@@ -25,6 +31,8 @@ defineProps<{
 
 const emit = defineEmits<{
   switchTab: [tab: RightTab];
+  agreeSpec: [answers: Record<string, string>];
+  dropSpec: [];
   refreshReport: [];
   refreshFiles: [];
   createSession: [];
@@ -35,6 +43,8 @@ const emit = defineEmits<{
   runReplay: [input: { cases: string[]; repeat: number; mode: 'semantic' | 'interactive'; strict: boolean }];
   stopReplay: [];
 }>();
+
+const changedFiles = computed(() => (props.changes ?? []).reduce((n, c) => n + (c.changes?.files.length ?? 0), 0));
 </script>
 
 <template>
@@ -52,6 +62,18 @@ const emit = defineEmits<{
           浏览器
         </button>
         <button
+          v-if="spec"
+          type="button"
+          role="tab"
+          class="tab-btn"
+          :class="{ active: activeTab === 'spec' }"
+          :aria-selected="activeTab === 'spec'"
+          @click="emit('switchTab', 'spec')"
+        >
+          方案
+          <span class="tab-badge" :class="spec.state === 'draft' ? 'warn' : spec.state === 'done' ? 'passed' : 'info'">{{ specBadge(spec) }}</span>
+        </button>
+        <button
           type="button"
           role="tab"
           class="tab-btn"
@@ -60,7 +82,7 @@ const emit = defineEmits<{
           @click="emit('switchTab', 'changes')"
         >
           改动
-          <span v-if="changes?.files.length" class="tab-badge info">{{ changes.files.length }}</span>
+          <span v-if="changedFiles" class="tab-badge info">{{ changedFiles }}</span>
         </button>
         <button
           type="button"
@@ -130,9 +152,11 @@ const emit = defineEmits<{
         />
       </div>
 
+      <SpecPane v-if="activeTab === 'spec' && spec" :spec="spec" :busy="isRunning" :sending="isAgreeing" @agree="(a) => emit('agreeSpec', a)" @drop="emit('dropSpec')" />
+
       <ChangesPane
         v-if="activeTab === 'changes'"
-        :repo="repo"
+        :repos="repos"
         :changes="changes"
         :loading="isLoadingChanges"
         :error="changesError"

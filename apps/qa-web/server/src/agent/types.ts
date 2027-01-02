@@ -15,6 +15,8 @@ export interface Conversation {
   qaSessionId: string | null;
   /** A sandbox the agent created for a conversation with no QA session. */
   sandboxId: string | null;
+  /** The saved project it was started from, or saved as. */
+  projectId: string | null;
   /** Sub-agent sessions, so later tasks resume with what the sub-agent already knows. */
   harnessSessions: Partial<Record<HarnessKind, string>>;
   createdAt: string;
@@ -36,6 +38,41 @@ export interface AgentMessage {
   role: 'user' | 'assistant';
   kind: MessageKind;
   content: string;
+  /** Files the user sent with it. */
+  attachments: Attachment[];
+  createdAt: string;
+}
+
+export type FileKind = 'pdf' | 'word' | 'excel' | 'slides' | 'html' | 'text' | 'image' | 'media' | 'archive' | 'other';
+
+/** A file as its message shows it. */
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+  kind: FileKind;
+  /** What the main agent is told about it. */
+  about: string;
+}
+
+/** A file the user gave the conversation. It lives in the sandbox. */
+export interface UploadedFile {
+  id: string;
+  conversationId: string;
+  /** Null until it is sent with a message. */
+  messageId: string | null;
+  sandboxId: string;
+  name: string;
+  size: number;
+  kind: FileKind;
+  path: string;
+  /** Its text, in the sandbox too. Empty when there is none. */
+  textPath: string;
+  textChars: number;
+  /** Pictures taken out of a document. */
+  images: number;
+  /** Why it could not be read, or only in part. */
+  note: string;
   createdAt: string;
 }
 
@@ -201,6 +238,66 @@ export interface Schedule {
   createdAt: string;
 }
 
+export interface ProjectRepo {
+  url: string;
+  /** owner/repo */
+  path: string;
+  /** Where to start from. Empty is the default branch. */
+  branch: string;
+}
+
+/** A set of repositories, how to run them and where the page is, saved for the next conversation. */
+export interface Project {
+  id: string;
+  name: string;
+  repos: ProjectRepo[];
+  targetUrl: string;
+  /** How to run it, and what to know about it. In the user's words. */
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SpecItemState = 'todo' | 'doing' | 'passed' | 'failed' | 'skipped';
+
+/** One part of the plan, with the bar it has to clear. */
+export interface SpecItem {
+  id: string;
+  title: string;
+  detail: string;
+  /** How to tell that it is done. */
+  done: string;
+  /** Which repository it changes. Empty when there is only one, or none. */
+  repo: string;
+  state: SpecItemState;
+  /** How it was checked, and what came of it. */
+  note: string;
+}
+
+export interface SpecQuestion {
+  id: string;
+  text: string;
+  /** Answers to pick from, the suggested one first. */
+  options: string[];
+  answer: string;
+}
+
+/** The plan of a piece of work. Nothing is built from a draft. */
+export interface Spec {
+  conversationId: string;
+  title: string;
+  summary: string;
+  items: SpecItem[];
+  questions: SpecQuestion[];
+  state: 'draft' | 'agreed' | 'done';
+  version: number;
+  /** When this version was written. Only what the user says later can agree to it. */
+  writtenAt: string;
+  agreedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type AgentEventBody =
   | {
       type: 'turn.start';
@@ -224,8 +321,12 @@ export type AgentEventBody =
   | { type: 'turn.end'; turnId: string; status: TurnState; stats: TurnStats; messageId: string | null; suggestion: Suggestion | null }
   | { type: 'job'; job: Job }
   | { type: 'approval'; approval: Approval }
-  /** The conversation's code repository was fetched, changed or removed. */
-  | { type: 'repo'; repo: Repo | null }
+  /** A code repository of the conversation was fetched, changed or removed: all of them as they are now. */
+  | { type: 'repos'; repos: Repo[] }
+  /** The plan was written, agreed to, or went on. */
+  | { type: 'spec'; spec: Spec | null }
+  /** The conversation was set up from a project, or saved as one. */
+  | { type: 'project'; project: Project }
   /** Approvals, tasks, memories or schedules changed somewhere: refetch the inbox. */
   | { type: 'inbox' }
   /** Events were missed (restart, or too far behind): reload the conversation. */

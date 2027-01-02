@@ -1,16 +1,19 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Option, Select, Sender } from '@king-design/vue';
-import type { MessageSendPayload } from '@king-design/vue';
-import type { Approval, ChatItem, Inbox, Job, Repo } from '../types/agent';
+import type { MessageSendPayload, SenderAttachment } from '@king-design/vue';
+import type { Approval, ChatItem, Inbox, Job, Project, Repo, Spec } from '../types/agent';
 import type { OpenRepoInput } from '../services/agentApi';
 import type { HarnessKind, ModelOption, QaSession } from '../types/qa';
 import { HARNESS_OPTIONS, QUICK_SCENARIOS } from '../utils/qaHelpers';
-import { formatElapsed } from '../utils/agentHelpers';
+import { formatElapsed, specBadge } from '../utils/agentHelpers';
+import { UPLOAD_LIMIT } from '../composables/useUploads';
 import AgentIcon from './AgentIcon.vue';
+import AttachmentChips from './AttachmentChips.vue';
 import InputForm from './InputForm.vue';
 import AgentPanel from './AgentPanel.vue';
 import { LinkText } from './LinkText';
+import ProjectPanel from './ProjectPanel.vue';
 import RepoPanel from './RepoPanel.vue';
 import TurnStatusCard from './TurnStatusCard.vue';
 
@@ -28,14 +31,25 @@ const props = defineProps<{
   inboxError: string | null;
   pendingCount: number;
   targetUrl: string;
-  /** The code repository of this conversation. */
-  repo: Repo | null;
+  /** The code repositories of this conversation. */
+  repos: Repo[];
+  /** The plan, when there is one. */
+  spec: Spec | null;
   repoPanelOpen: boolean;
   openRepo: (input: OpenRepoInput) => Promise<string>;
+  projects: Project[];
+  /** The saved project this conversation belongs to. */
+  project: Project | null;
+  saveProject: (input: { name: string; notes: string }) => Promise<void>;
   harness: HarnessKind;
   model: string;
   models: ModelOption[];
   draft: string;
+  /** Files waiting in the input box. */
+  attachments: SenderAttachment[];
+  isUploading: boolean;
+  /** One of them is ready to go. */
+  hasFiles: boolean;
   isCreating: boolean;
   isRunning: boolean;
   /** Something works in the sandbox, in a turn or in the background. */
@@ -48,16 +62,20 @@ const emit = defineEmits<{
   'update:harness': [value: HarnessKind];
   'update:model': [value: string];
   'update:draft': [value: string];
+  'update:attachments': [value: SenderAttachment[]];
   'update:repoPanelOpen': [value: boolean];
-  removeRepo: [];
+  removeRepo: [id: string];
+  useProject: [id: string];
+  removeProject: [id: string];
   selectSession: [id: string];
   createSession: [];
   deleteSession: [id: string];
   syncTargetUrl: [];
-  send: [prompt: string];
+  send: [prompt: string, withFiles?: boolean];
   stop: [];
   resumeAfterTakeover: [];
   openReport: [];
+  openSpec: [];
   loadSteps: [turnId: string];
   background: [turnId: string];
   decide: [approvalId: string, approve: boolean];
@@ -76,9 +94,10 @@ const showPanel = ref(false);
 
 // The Sender shows stop or send, never both: while a turn runs it is stop
 // until the user types something, which then joins the turn.
-const showStop = computed(() => props.isRunning && !props.draft.trim());
+const showStop = computed(() => props.isRunning && !props.draft.trim() && !props.attachments.length);
+const cannotSend = computed(() => props.isUploading || (!props.draft.trim() && !props.hasFiles));
 const placeholder = computed(() =>
-  props.isRunning ? '干活时也能说话：提问、补充，或者换个方向' : '说说要做什么（Enter 发送，Shift+Enter 换行）',
+  props.isRunning ? '干活时也能说话：提问、补充，或者换个方向' : '说说要做什么，PRD、截图、表格可以直接拖进来',
 );
 
 const now = ref(Date.now());
@@ -101,19 +120,29 @@ function goTo(conversationId: string): void {
   emit('selectSession', conversationId);
 }
 
+// Another conversation gets a fresh panel. One that the panel itself just started does not: its form is in use.
+const repoPanelKey = ref(0);
+watch(
+  () => props.activeSession?.id,
+  (_id, before) => {
+    if (before) repoPanelKey.value += 1;
+  },
+);
+
 const repoLabel = computed(() => {
-  const r = props.repo;
-  if (!r) return '代码仓库';
-  if (r.state === 'cloning') return `正在拉 ${r.path}${r.progress ? ` ${r.progress}%` : ''}`;
-  return r.state === 'error' ? `${r.path} 没拉下来` : r.path;
+  const list = props.repos;
+  const moving = list.find((r) => r.state === 'cloning');
+  if (moving) return `正在拉 ${moving.path}${moving.progress ? ` ${moving.progress}%` : ''}`;
+  const broken = list.find((r) => r.state === 'error');
+  if (broken) return `${broken.path} 没拉下来`;
+  return list.length > 1 ? `${list.length} 个仓库` : (list[0]?.path ?? '代码仓库');
 });
+const repoState = computed(() => (['cloning', 'error', 'ready'] as const).find((s) => props.repos.some((r) => r.state === s)) ?? 'none');
 
 const lastKey = computed(() => props.items[props.items.length - 1]?.key ?? '');
 
 function handleMessageSend(payload: MessageSendPayload): void {
-  const text = (payload?.value ?? '').trim();
-  if (!text) return;
-  emit('send', text);
+  emit('send', (payload?.value ?? '').trim(), true);
 }
 
 function useQuickScenario(prompt: string): void {
@@ -236,13 +265,17 @@ watch(
       <button
         type="button"
         class="context-chip"
-        :class="[repo?.state ?? 'none', { active: repoPanelOpen }]"
+        :class="[repoState, { active: repoPanelOpen }]"
         :aria-expanded="repoPanelOpen"
-        :title="repo ? `${repo.host}/${repo.path}` : '要改代码时加一个仓库'"
+        :title="repos.length ? repos.map((r) => r.path).join('、') : '要改代码时加仓库，前端后端可以一起加'"
         @click="emit('update:repoPanelOpen', !repoPanelOpen)"
       >
         <AgentIcon name="git" :size="14" />
         <span class="context-text">{{ repoLabel }}</span>
+      </button>
+      <button v-if="spec" type="button" class="context-chip spec-chip" :class="spec.state" :title="spec.title" @click="emit('openSpec')">
+        <AgentIcon name="plan" :size="14" />
+        <span class="context-text">方案 {{ specBadge(spec) }}</span>
       </button>
       <label class="context-url">
         <AgentIcon name="globe" :size="14" />
@@ -261,24 +294,43 @@ watch(
 
     <RepoPanel
       v-if="repoPanelOpen"
-      :key="activeSession?.id ?? 'new'"
-      :repo="repo"
+      :key="repoPanelKey"
+      :repos="repos"
       :busy="isSandboxBusy"
       :open="openRepo"
-      @remove="emit('removeRepo')"
+      @remove="(id) => emit('removeRepo', id)"
       @close="emit('update:repoPanelOpen', false)"
-    />
+    >
+      <ProjectPanel
+        :projects="projects"
+        :current="project"
+        :repos="repos"
+        :target-url="targetUrl"
+        :busy="isSandboxBusy"
+        :save="saveProject"
+        @use="(id) => emit('useProject', id)"
+        @remove="(id) => emit('removeProject', id)"
+      />
+    </RepoPanel>
 
     <div v-if="errorMessage" class="alert-banner error" role="alert">
       <span>{{ errorMessage }}</span>
     </div>
 
-    <div ref="listRef" class="chat-scroll">
+    <div ref="listRef" class="chat-scroll" :class="{ empty: items.length === 0 }">
       <div v-if="items.length === 0" class="empty-chat">
         <p class="empty-title">想做什么，直接说</p>
         <p class="empty-sub">
           改代码、测网页、查资料、处理数据都行。它在一台云端沙箱里动手，你能在右侧看着，也能随时接手。仓库和网址用得上再填。
         </p>
+        <div v-if="projects.length && !repos.length" class="project-start">
+          <p class="start-title">从项目开始</p>
+          <div class="start-row">
+            <button v-for="p in projects.slice(0, 6)" :key="p.id" type="button" class="start-chip" :disabled="isCreating" :title="p.repos.map((r) => r.path).join('、')" @click="emit('useProject', p.id)">
+              {{ p.name }}<span v-if="p.repos.length">{{ p.repos.length }} 个仓库</span>
+            </button>
+          </div>
+        </div>
         <div class="scenario-grid">
           <button
             v-for="item in QUICK_SCENARIOS"
@@ -302,7 +354,8 @@ watch(
               <div class="message-meta">
                 <span class="message-role">你</span>
               </div>
-              <div class="message-bubble">{{ m.content }}</div>
+              <AttachmentChips v-if="m.attachments.length" :conversation-id="m.conversationId" :files="m.attachments" />
+              <div v-if="m.content" class="message-bubble">{{ m.content }}</div>
             </article>
             <p v-if="!item.users.length && item.turn?.label" class="chat-notice trigger">
               <AgentIcon :name="item.turn.trigger === 'schedule' ? 'clock' : 'layers'" :size="12" />
@@ -321,14 +374,10 @@ watch(
                 @decide="(id, yes) => emit('decide', id, yes)"
                 @background="(id) => emit('background', id)"
               />
-              <div
-                v-for="m in item.extras"
-                :key="m.id"
-                class="message-bubble extra"
-                :class="m.role === 'user' ? 'mine' : 'aside'"
-              >
-                {{ m.content }}
-              </div>
+              <template v-for="m in item.extras" :key="m.id">
+                <AttachmentChips v-if="m.attachments.length" class="extra-files" :conversation-id="m.conversationId" :files="m.attachments" />
+                <div v-if="m.content" class="message-bubble extra" :class="m.role === 'user' ? 'mine' : 'aside'">{{ m.content }}</div>
+              </template>
               <div v-if="item.reply" class="message-bubble reply"><LinkText :text="item.reply" /></div>
               <div
                 v-if="item.key === lastKey && item.turn?.state === 'done' && (activeSession?.report || item.turn.suggestion)"
@@ -381,8 +430,14 @@ watch(
       <Sender
         :value="draft"
         width="100%"
-        :maxHeight="200"
-        uploadButton="none"
+        :maxHeight="attachments.length ? 300 : 200"
+        uploadButton="toolbar"
+        :buttonTooltip="{ upload: '传文件：PRD、原型图、表格、日志都行' }"
+        :attachments="attachments"
+        :uploadProps="{ autoUpload: false, limit: UPLOAD_LIMIT }"
+        :dragFile="true"
+        :pasteFile="true"
+        :sendDisabled="cannotSend && !showStop"
         :generating="showStop"
         :loading="isCreating"
         :disabled="isCreating"
@@ -390,6 +445,7 @@ watch(
         :clearOnSend="true"
         :placeholder="placeholder"
         @update:value="(val: string) => emit('update:draft', val)"
+        @update:attachments="(next: SenderAttachment[]) => emit('update:attachments', next ?? [])"
         @messageSend="handleMessageSend"
         @stopGenerate="emit('stop')"
       >

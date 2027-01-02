@@ -84,8 +84,15 @@ export class RepoWorkspace {
     private readonly at: { root: string; shm: string } = { root: '/workspace/code', shm: '/dev/shm' },
   ) {}
 
-  dir(ref: Pick<RepoRef, 'name'>): string {
-    return `${this.at.root}/${ref.name}`;
+  dir(name: string): string {
+    return `${this.at.root}/${name}`;
+  }
+
+  /** Which repository is in a folder: null when the folder is not there, '' when it is something else. */
+  async originOf(sandboxId: string, dir: string): Promise<string | null> {
+    const q = shellQuote(dir);
+    const out = await this.local(sandboxId, `if [ -e ${q} ]; then echo "at $(git -C ${q} config --get remote.origin.url 2>/dev/null)"; fi`);
+    return out.startsWith('at ') ? out.slice(3).trim() : null;
   }
 
   /** Runs a script that talks to the remote, with the token when there is one. */
@@ -150,9 +157,9 @@ export class RepoWorkspace {
   async clone(
     sandboxId: string,
     ref: RepoRef,
+    dir: string,
     opts: { branch?: string; auth: GitAuth | null; signal?: AbortSignal; onProgress?(percent: number): void },
   ): Promise<{ dir: string; branch: string; commit: string }> {
-    const dir = this.dir(ref);
     const q = shellQuote(dir);
     const tmp = shellQuote(`${dir}.part`);
     await this.remote(
@@ -169,6 +176,28 @@ export class RepoWorkspace {
   async setAuthor(sandboxId: string, dir: string, author: { name: string; email: string }): Promise<void> {
     const q = shellQuote(dir);
     await this.local(sandboxId, `git -C ${q} config user.name ${shellQuote(author.name)} && git -C ${q} config user.email ${shellQuote(author.email)} 2>&1`);
+  }
+
+  /** The branch the remote starts from, as it was when this was cloned. */
+  async defaultBranch(sandboxId: string, dir: string): Promise<string> {
+    return (await this.local(sandboxId, `git -C ${shellQuote(dir)} rev-parse --abbrev-ref origin/HEAD`)).trim().replace(/^origin\//, '');
+  }
+
+  /** Where the work in a folder left `base`. */
+  async forkPoint(sandboxId: string, dir: string, base: string): Promise<string> {
+    return (await this.local(sandboxId, `git -C ${shellQuote(dir)} merge-base HEAD ${shellQuote(`refs/remotes/origin/${base}`)}`)).trim();
+  }
+
+  /** Goes to another branch of the remote, unless something here would get in the way. Fetch first. */
+  async switchTo(sandboxId: string, dir: string, branch: string): Promise<'done' | 'missing' | 'dirty'> {
+    const b = shellQuote(branch);
+    const remote = shellQuote(`refs/remotes/origin/${branch}`);
+    const out = await this.local(
+      sandboxId,
+      `cd ${shellQuote(dir)} && if ! git rev-parse -q --verify ${remote} >/dev/null; then echo missing; elif [ -n "$(git status --porcelain)" ]; then echo dirty; ` +
+        `else { git checkout -q ${b} -- 2>/dev/null || git checkout -q -b ${b} ${remote}; } 2>&1 && { git merge -q --ff-only ${remote} >/dev/null 2>&1 || true; } && echo done; fi`,
+    );
+    return out.trim().split('\n').pop() as 'done' | 'missing' | 'dirty';
   }
 
   /** Whether the folder is there and is a repository. */

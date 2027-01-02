@@ -11,7 +11,18 @@ export interface AgentMessage {
   role: 'user' | 'assistant';
   kind: MessageKind;
   content: string;
+  attachments: Attachment[];
   createdAt: string;
+}
+
+/** A file the user sent with a message. */
+export interface Attachment {
+  id: string;
+  name: string;
+  size: number;
+  kind: 'pdf' | 'word' | 'excel' | 'slides' | 'html' | 'text' | 'image' | 'media' | 'archive' | 'other';
+  /** Type, size and how much text was read, in words. */
+  about: string;
 }
 
 export type TurnTrigger = 'user' | 'job' | 'schedule';
@@ -125,8 +136,9 @@ export interface Approval {
   decidedAt: string | null;
 }
 
-/** The conversation's code repository, in its sandbox. */
+/** One of the conversation's code repositories, in its sandbox. */
 export interface Repo {
+  id: string;
   url: string;
   host: string;
   /** owner/repo */
@@ -135,6 +147,8 @@ export interface Repo {
   baseBranch: string;
   state: 'cloning' | 'ready' | 'error';
   error: string;
+  /** The host that wants a token, or another one. */
+  needToken?: string;
   /** How far the download is, in percent. */
   progress: number;
   /** The branch the change was pushed to, once it was. */
@@ -163,6 +177,73 @@ export interface Changes {
   commits: number;
   dirty: boolean;
   truncated: boolean;
+}
+
+export interface ProjectRepo {
+  url: string;
+  /** owner/repo */
+  path: string;
+  /** Where to start from. Empty is the default branch. */
+  branch: string;
+}
+
+/** A set of repositories, how to run them and where the page is, saved for the next conversation. */
+export interface Project {
+  id: string;
+  name: string;
+  repos: ProjectRepo[];
+  targetUrl: string;
+  /** How to run it, and what to know about it. In the user's words. */
+  notes: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type SpecItemState = 'todo' | 'doing' | 'passed' | 'failed' | 'skipped';
+
+/** One part of the plan, with the bar it has to clear. */
+export interface SpecItem {
+  id: string;
+  title: string;
+  detail: string;
+  /** How to tell that it is done. */
+  done: string;
+  /** Which repository it changes. Empty when there is only one, or none. */
+  repo: string;
+  state: SpecItemState;
+  /** How it was checked, and what came of it. */
+  note: string;
+}
+
+export interface SpecQuestion {
+  id: string;
+  text: string;
+  /** Answers to pick from, the suggested one first. */
+  options: string[];
+  answer: string;
+}
+
+/** The plan of a piece of work. Nothing is built from a draft. */
+export interface Spec {
+  conversationId: string;
+  title: string;
+  summary: string;
+  items: SpecItem[];
+  questions: SpecQuestion[];
+  state: 'draft' | 'agreed' | 'done';
+  version: number;
+  /** When this version was written. Only what the user says later can agree to it. */
+  writtenAt: string;
+  agreedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** What changed in one repository. `changes` is null when it could not be read. */
+export interface RepoChanges {
+  repoId: string;
+  changes: Changes | null;
+  error: string | null;
 }
 
 /** A Git host with a saved token. The token itself never comes back. */
@@ -224,7 +305,9 @@ export interface ConversationDetail {
   jobs: Job[];
   /** Approvals still waiting for the user. */
   approvals: Approval[];
-  repo: Repo | null;
+  repos: Repo[];
+  spec: Spec | null;
+  project: Project | null;
   lastEventId: string;
 }
 
@@ -245,7 +328,9 @@ export type AgentEvent = EventBase &
     | { type: 'message'; message: AgentMessage; clientId?: string }
     | { type: 'job'; job: Job }
     | { type: 'approval'; approval: Approval }
-    | { type: 'repo'; repo: Repo | null }
+    | { type: 'repos'; repos: Repo[] }
+    | { type: 'spec'; spec: Spec | null }
+    | { type: 'project'; project: Project }
     | { type: 'inbox' }
     | ({ type: 'status' } & TurnStatus)
     | { type: 'step'; step: AgentStep }

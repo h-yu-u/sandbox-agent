@@ -1,26 +1,32 @@
 // SQLite storage for conversations, messages, turns, steps and jobs. Uses
 // node:sqlite (Node 22.13+), so there is no native module to build. One file
 // is enough for a single BFF; a shared database can replace it later.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { GitConnection } from './git/connections.js';
+import type { Repo } from './git/service.js';
 import type {
   AgentMessage,
   AgentStep,
   Approval,
+  Attachment,
   Conversation,
   ConversationKind,
   Job,
   Memory,
   MessageKind,
+  Project,
   Schedule,
+  Spec,
   Suggestion,
   Turn,
   TurnState,
   TurnStats,
   TurnStatus,
   TurnTrigger,
+  UploadedFile,
 } from './types.js';
 
 const SCHEMA = `
@@ -118,10 +124,27 @@ CREATE TABLE IF NOT EXISTS schedule (
   last_summary TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS repo (
+CREATE TABLE IF NOT EXISTS code_repo (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS code_repo_conv ON code_repo (conversation_id);
+CREATE TABLE IF NOT EXISTS project (
+  id TEXT PRIMARY KEY,
+  data TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS spec (
   conversation_id TEXT PRIMARY KEY,
   data TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS file (
+  id TEXT PRIMARY KEY,
+  conversation_id TEXT NOT NULL,
+  message_id TEXT,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS file_conv ON file (conversation_id);
 CREATE TABLE IF NOT EXISTS git_connection (
   id TEXT PRIMARY KEY,
   host TEXT NOT NULL UNIQUE,
@@ -133,7 +156,9 @@ CREATE TABLE IF NOT EXISTS git_connection (
 /** Columns added after the first release, so an existing agent.db keeps working. */
 const ADDED_COLUMNS: [table: string, column: string, decl: string][] = [
   ['conversation', 'summary_upto', 'INTEGER NOT NULL DEFAULT 0'],
+  ['conversation', 'project_id', 'TEXT'],
   ['message', 'kind', "TEXT NOT NULL DEFAULT 'chat'"],
+  ['message', 'attachments', "TEXT NOT NULL DEFAULT '[]'"],
   ['turn', 'trigger_kind', "TEXT NOT NULL DEFAULT 'user'"],
   ['turn', 'label', 'TEXT'],
   ['turn', 'suggestion', 'TEXT'],
@@ -186,6 +211,7 @@ export class AgentStore {
       if (!cols.some((c) => c.name === column)) this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
     }
     this.db.exec('CREATE INDEX IF NOT EXISTS job_conv ON job (conversation_id)');
+    this.moveOldRepos();
     const row = this.db.prepare('SELECT MAX(seq) AS m FROM step').get() as Row | undefined;
     this.stepSeq = Number(row?.m ?? 0) || 0;
     // A turn that was running when the BFF stopped cannot resume: close it.
@@ -212,6 +238,7 @@ export class AgentStore {
       summaryUpTo: Number(row.summary_upto ?? 0) || 0,
       qaSessionId: sn(row.qa_session_id),
       sandboxId: sn(row.sandbox_id),
+      projectId: sn(row.project_id),
       harnessSessions: json(row.harness_sessions, {}),
       createdAt: s(row.created_at),
       updatedAt: s(row.updated_at),
@@ -244,13 +271,13 @@ export class AgentStore {
     return (this.db.prepare('SELECT * FROM conversation ORDER BY updated_at DESC').all() as Row[]).map((r) => this.conv(r));
   }
 
-  updateConversation(id: string, patch: Partial<Pick<Conversation, 'title' | 'summary' | 'summaryUpTo' | 'sandboxId' | 'harnessSessions'>>): void {
+  updateConversation(id: string, patch: Partial<Pick<Conversation, 'title' | 'summary' | 'summaryUpTo' | 'sandboxId' | 'projectId' | 'harnessSessions'>>): void {
     const cur = this.getConversation(id);
     if (!cur) return;
     const next = { ...cur, ...patch };
     this.db
-      .prepare('UPDATE conversation SET title = ?, summary = ?, summary_upto = ?, sandbox_id = ?, harness_sessions = ?, updated_at = ? WHERE id = ?')
-      .run(next.title, next.summary, next.summaryUpTo, next.sandboxId, JSON.stringify(next.harnessSessions), new Date().toISOString(), id);
+      .prepare('UPDATE conversation SET title = ?, summary = ?, summary_upto = ?, sandbox_id = ?, project_id = ?, harness_sessions = ?, updated_at = ? WHERE id = ?')
+      .run(next.title, next.summary, next.summaryUpTo, next.sandboxId, next.projectId, JSON.stringify(next.harnessSessions), new Date().toISOString(), id);
   }
 
   deleteConversation(id: string): void {
@@ -259,7 +286,7 @@ export class AgentStore {
       this.db.prepare('DELETE FROM step WHERE turn_id = ?').run(s(t.id));
       this.db.prepare('DELETE FROM job WHERE turn_id = ?').run(s(t.id));
     }
-    for (const table of ['job', 'approval', 'schedule', 'repo']) {
+    for (const table of ['job', 'approval', 'schedule', 'code_repo', 'file', 'spec']) {
       this.db.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`).run(id);
     }
     this.db.prepare('DELETE FROM turn WHERE conversation_id = ?').run(id);
@@ -269,23 +296,85 @@ export class AgentStore {
 
   // ---- code repositories ----
 
-  getRepo<T>(conversationId: string): T | null {
-    const row = this.db.prepare('SELECT data FROM repo WHERE conversation_id = ?').get(conversationId) as Row | undefined;
-    return row ? json<T | null>(row.data, null) : null;
+  /** The repositories of a conversation in the order they were added, or everyone's. */
+  listRepos(conversationId?: string): Repo[] {
+    const rows = conversationId
+      ? this.db.prepare('SELECT data FROM code_repo WHERE conversation_id = ? ORDER BY rowid').all(conversationId)
+      : this.db.prepare('SELECT data FROM code_repo ORDER BY rowid').all();
+    return (rows as Row[]).flatMap((r) => json<Repo | null>(r.data, null) ?? []);
   }
 
-  listRepos<T>(): T[] {
-    return (this.db.prepare('SELECT data FROM repo').all() as Row[]).map((r) => json<T | null>(r.data, null)).filter((r): r is T & {} => r !== null);
-  }
-
-  saveRepo(conversationId: string, data: unknown): void {
+  saveRepo(repo: Repo): void {
     this.db
-      .prepare('INSERT INTO repo (conversation_id, data) VALUES (?, ?) ON CONFLICT(conversation_id) DO UPDATE SET data = excluded.data')
-      .run(conversationId, JSON.stringify(data));
+      .prepare('INSERT INTO code_repo (id, conversation_id, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data')
+      .run(repo.id, repo.conversationId, JSON.stringify(repo));
   }
 
-  deleteRepo(conversationId: string): void {
-    this.db.prepare('DELETE FROM repo WHERE conversation_id = ?').run(conversationId);
+  deleteRepo(id: string): void {
+    this.db.prepare('DELETE FROM code_repo WHERE id = ?').run(id);
+  }
+
+  /** The first release knew one repository per conversation, in a table of its own. */
+  private moveOldRepos(): void {
+    if (!this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'repo'").get()) return;
+    for (const r of this.db.prepare('SELECT data FROM repo').all() as Row[]) {
+      const repo = json<Repo | null>(r.data, null);
+      if (repo) this.saveRepo({ ...repo, id: `repo_${crypto.randomBytes(6).toString('hex')}`, pushedCommit: '' });
+    }
+    this.db.exec('DROP TABLE repo');
+  }
+
+  // ---- projects ----
+
+  listProjects(): Project[] {
+    const rows = this.db.prepare('SELECT data FROM project').all() as Row[];
+    return rows
+      .map((r) => json<Project | null>(r.data, null))
+      .filter((p): p is Project => p !== null)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  saveProject(project: Project): void {
+    this.db.prepare('INSERT INTO project (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data').run(project.id, JSON.stringify(project));
+  }
+
+  deleteProject(id: string): boolean {
+    return Number(this.db.prepare('DELETE FROM project WHERE id = ?').run(id).changes) > 0;
+  }
+
+  // ---- plans ----
+
+  getSpec(conversationId: string): Spec | null {
+    const row = this.db.prepare('SELECT data FROM spec WHERE conversation_id = ?').get(conversationId) as Row | undefined;
+    return row ? json<Spec | null>(row.data, null) : null;
+  }
+
+  saveSpec(spec: Spec): void {
+    this.db
+      .prepare('INSERT INTO spec (conversation_id, data) VALUES (?, ?) ON CONFLICT(conversation_id) DO UPDATE SET data = excluded.data')
+      .run(spec.conversationId, JSON.stringify(spec));
+  }
+
+  deleteSpec(conversationId: string): void {
+    this.db.prepare('DELETE FROM spec WHERE conversation_id = ?').run(conversationId);
+  }
+
+  // ---- files the user gave ----
+
+  addFile(f: UploadedFile): void {
+    if (!this.getConversation(f.conversationId)) return;
+    this.db.prepare('INSERT INTO file (id, conversation_id, message_id, data) VALUES (?, ?, ?, ?)').run(f.id, f.conversationId, f.messageId, JSON.stringify(f));
+  }
+
+  listFiles(conversationId: string): UploadedFile[] {
+    return (this.db.prepare('SELECT message_id, data FROM file WHERE conversation_id = ? ORDER BY rowid').all(conversationId) as Row[]).flatMap((r) => {
+      const f = json<UploadedFile | null>(r.data, null);
+      return f ? [{ ...f, messageId: sn(r.message_id) }] : [];
+    });
+  }
+
+  deleteFile(id: string): void {
+    this.db.prepare('DELETE FROM file WHERE id = ?').run(id);
   }
 
   /** Saved Git tokens, still encrypted. */
@@ -312,8 +401,9 @@ export class AgentStore {
     // A turn can finish after its conversation was deleted: drop its messages.
     if (!this.db.prepare('SELECT 1 FROM conversation WHERE id = ?').get(m.conversationId)) return;
     this.db
-      .prepare('INSERT INTO message (id, conversation_id, turn_id, role, kind, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(m.id, m.conversationId, m.turnId, m.role, m.kind, m.content, m.createdAt);
+      .prepare('INSERT INTO message (id, conversation_id, turn_id, role, kind, content, attachments, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(m.id, m.conversationId, m.turnId, m.role, m.kind, m.content, JSON.stringify(m.attachments), m.createdAt);
+    for (const a of m.attachments) this.db.prepare('UPDATE file SET message_id = ? WHERE id = ? AND conversation_id = ?').run(m.id, a.id, m.conversationId);
     this.db.prepare('UPDATE conversation SET updated_at = ? WHERE id = ?').run(m.createdAt, m.conversationId);
   }
 
@@ -325,6 +415,7 @@ export class AgentStore {
       role: s(r.role) === 'user' ? 'user' : 'assistant',
       kind: (s(r.kind) || 'chat') as MessageKind,
       content: s(r.content),
+      attachments: json<Attachment[]>(r.attachments, []),
       createdAt: s(r.created_at),
     };
   }

@@ -2,8 +2,11 @@
 // recorded cases, stop background work, and switch to the strong model for
 // planning.
 import type { HarnessKind } from '../../types.js';
+import { fileBrief, type FileService } from '../files/service.js';
 import type { RepoService } from '../git/service.js';
 import type { JobHandle, JobManager } from '../jobs.js';
+import { projectBrief, type ProjectBook } from '../projects.js';
+import { specBrief, type SpecBook } from '../spec.js';
 import type { AgentStore } from '../store.js';
 import type { SandboxBinding, SandboxOps } from '../subagent.js';
 import type { Conversation } from '../types.js';
@@ -23,8 +26,13 @@ export interface BuiltinToolDeps {
   sandbox: SandboxOps;
   sandboxes: SandboxResolver;
   jobs: JobManager;
-  /** The conversation's code repository, when there can be one. */
-  repos?: Pick<RepoService, 'get' | 'changes' | 'touch'>;
+  /** The conversation's code repositories, when there can be any. */
+  repos?: Pick<RepoService, 'ready' | 'changes' | 'touch' | 'isMoving' | 'settled'>;
+  /** What the user uploaded. */
+  files?: Pick<FileService, 'list'>;
+  /** The plan the work follows. */
+  specs?: Pick<SpecBook, 'get'>;
+  projects?: Pick<ProjectBook, 'of'>;
   /** Work running longer than this moves to the background. 0: never. */
   backgroundAfterMs?: number;
 }
@@ -125,15 +133,29 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
         ctx,
         run: async (jobCtx, hooks) => {
           const conv = ctx.conversation;
-          const repo = deps.repos?.get(conv.id);
-          const ready = repo?.state === 'ready' && repo.sandboxId === binding.sandboxId ? repo : null;
-          const task = ready ? `${String(args.task)}\n\n${repoBrief(ready)}` : String(args.task);
+          if (deps.repos?.isMoving(conv.id)) {
+            jobCtx.say('等代码拉完就开始');
+            await deps.repos.settled(conv.id, jobCtx.signal);
+          }
+          const code = (deps.repos?.ready(conv.id) ?? []).filter((r) => r.sandboxId === binding.sandboxId);
+          const files = (deps.files?.list(conv.id) ?? []).filter((f) => f.messageId && f.sandboxId === binding.sandboxId);
+          const spec = deps.specs?.get(conv.id);
+          const project = deps.projects?.of(conv.id);
+          const task = [
+            String(args.task),
+            spec && spec.state !== 'done' ? specBrief(spec) : '',
+            code.length ? repoBrief(code) : '',
+            project ? projectBrief(project) : '',
+            files.length ? fileBrief(files) : '',
+          ]
+            .filter(Boolean)
+            .join('\n\n');
           const result = await subAgentWork({ store, sandbox, binding, kind, harness, model: ctx.prefs.model, task }, jobCtx, hooks);
-          if (!ready || !deps.repos) return result;
+          if (!code.length || !deps.repos) return result;
           // What the sub-agent really changed, next to what it says it changed.
-          const changed = await deps.repos.changes(conv).catch(() => null);
+          const changed = await deps.repos.changes(conv);
           deps.repos.touch(conv.id);
-          return changed ? { ...result, content: { ...(result.content as Record<string, unknown>), repoChanges: changesForModel(changed, false) } } : result;
+          return { ...result, content: { ...(result.content as Record<string, unknown>), repoChanges: changesForModel(changed, false) } };
         },
       });
       return settle(handle, ctx, { background: args.background === true, afterMs });

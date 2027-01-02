@@ -36,25 +36,34 @@ export interface GitServer {
   seen: string[];
   /** Commits a change to main from someone else. */
   commit(file: string, text: string): void;
+  /** Another repository next to team/shop, with one file; returns the bare one. */
+  add(name: string, file: string, text: string): string;
   close(): void;
 }
 
 /** Serves team/shop, which is private unless `open`. */
 export async function gitServer(root: string, opts: { open?: boolean } = {}): Promise<GitServer> {
-  const bare = path.join(root, 'team', 'shop.git');
-  fs.mkdirSync(bare, { recursive: true });
-  git(bare, 'init', '-q', '--bare', '-b', 'main');
-  git(bare, 'config', 'http.receivepack', 'true');
-  const seed = path.join(root, 'seed');
-  git(root, 'clone', '-q', bare, seed);
-  const commit = (file: string, text: string): void => {
-    fs.mkdirSync(path.dirname(path.join(seed, file)), { recursive: true });
-    fs.writeFileSync(path.join(seed, file), text);
-    git(seed, 'checkout', '-q', '-B', 'main');
-    git(seed, 'add', '-A');
-    git(seed, 'commit', '-q', '-m', `seed ${file}`);
-    git(seed, 'push', '-q', 'origin', 'main');
+  const init = (name: string): { bare: string; commit(file: string, text: string): void } => {
+    const bare = path.join(root, `${name}.git`);
+    fs.mkdirSync(bare, { recursive: true });
+    git(bare, 'init', '-q', '--bare', '-b', 'main');
+    git(bare, 'config', 'http.receivepack', 'true');
+    const seed = path.join(root, 'seed', name);
+    fs.mkdirSync(path.dirname(seed), { recursive: true });
+    git(root, 'clone', '-q', bare, seed);
+    return {
+      bare,
+      commit(file, text) {
+        fs.mkdirSync(path.dirname(path.join(seed, file)), { recursive: true });
+        fs.writeFileSync(path.join(seed, file), text);
+        git(seed, 'checkout', '-q', '-B', 'main');
+        git(seed, 'add', '-A');
+        git(seed, 'commit', '-q', '-m', `seed ${file}`);
+        git(seed, 'push', '-q', 'origin', 'main');
+      },
+    };
   };
+  const { bare, commit } = init('team/shop');
   commit('src/cart.ts', 'export function setCount(n: number) {\n  return n;\n}\n');
   commit('README.md', '# Shop\n');
 
@@ -111,6 +120,11 @@ export async function gitServer(root: string, opts: { open?: boolean } = {}): Pr
     bare,
     seen,
     commit,
+    add: (name, file, text) => {
+      const made = init(name);
+      made.commit(file, text);
+      return made.bare;
+    },
     close: () => {
       srv.closeAllConnections();
       srv.close();
@@ -148,6 +162,16 @@ export class LocalSandbox {
   async killProcess(_sb: string, id: string) {
     const pid = this.procs.get(id)?.pid;
     if (pid) process.kill(-pid, 'SIGKILL');
+  }
+  async writeFile(_sb: string, file: string, bytes: Buffer) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, bytes);
+  }
+  async readFileBytes(_sb: string, file: string) {
+    return fs.existsSync(file) ? { bytes: fs.readFileSync(file), contentType: 'application/octet-stream' } : null;
+  }
+  async deleteFile(_sb: string, file: string) {
+    fs.rmSync(file, { recursive: true });
   }
   async runCommand(_sb: string, cmd: string, opts: { stdin?: string } = {}) {
     this.cmds.push(cmd);

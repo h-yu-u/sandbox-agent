@@ -29,6 +29,7 @@
 | `AGENT_REQUEST_TIMEOUT_MS` | `120000` | |
 | `AGENT_TURN_TOKEN_BUDGET` | `400000` | 一轮最多用多少 token，到了就收尾回复；`0` 不限 |
 | `AGENT_SECRET_KEY` | 空 | 加密 Git 访问令牌用的口令。不填就在数据目录里生成一个密钥文件，见[代码仓库](#代码仓库) |
+| `AGENT_UPLOAD_MAX_MB` | `50` | 一个文件最多多大，见[传文件](#传文件) |
 | `AGENT_PROBE_ON_START` | `1` | 启动时测一遍每个角色的模型，结果写进日志；`0` 关掉 |
 
 要接多个提供方，用 `AGENT_MODELS_FILE` 指向一个 YAML（或 JSON）文件：
@@ -60,16 +61,19 @@ first_token_timeout_ms: 8000
 | 工具 | 作用 |
 | --- | --- |
 | `run_in_sandbox` | 把任务交给子 Agent：`kind=qa` 在实时浏览器里测试，`kind=code` 看代码、改代码、跑测试，`kind=task` 是其它要动手的事，比如查资料、处理数据、写脚本。子 Agent 的会话会保留，下一次派活接着用。`background: true` 放到后台跑 |
-| `repo_open` | 把代码仓库拉到沙箱，或者更新到最新 |
-| `repo_changes` | 看仓库里改了什么 |
-| `repo_deliver` | 用户同意后，提交、推分支、开 PR |
+| `file_read` | 读用户传的文件，长的分几次读完 |
+| `spec_write`、`spec_update` | 写方案给用户确认；记下用户的答复和每一项的验收结果 |
+| `repo_open` | 把代码仓库拉到沙箱，或者更新到最新。可以拉几个 |
+| `repo_changes` | 看各个仓库里改了什么 |
+| `repo_deliver` | 用户同意后，提交、推分支、开 PR，几个仓库一次交 |
+| `project_open`、`project_save` | 打开存过的项目；把这一组仓库存成项目 |
 | `report_read` | 读沙箱里最近一次 `report.json` |
 | `replay_run` | 回放录好的用例，见 [replay.md](replay.md) |
 | `job_stop` | 停掉一个后台任务 |
 | `ask_approval` | 做不可撤销的事之前先问用户 |
 | `memory_save`、`memory_forget` | 记住、忘掉一条信息 |
 | `schedule_create`、`schedule_cancel` | 建、取消定时任务 |
-| `plan` | 切换到 `strong` 模型做规划 |
+| `plan` | 切换到 `strong` 模型，想清楚再做 |
 
 每个工具的参数里都有必填的 `intent`：模型用一句话说明为什么做这一步，它就是状态消息的标题。每轮最多 25 次工具调用。
 
@@ -137,9 +141,46 @@ first_token_timeout_ms: 8000
 
 这个功能要求沙箱镜像里有新的 `agent-say` 和 `qa-browser`，更新代码后需要重新构建镜像：`make image harness-image`。
 
+## 功能开发
+
+做新功能时，主 Agent 先出方案再动手：
+
+1. 读完需求（传上来的 PRD，或者聊天里说的），再派子 Agent 只读地看一遍现有代码。
+2. 写一份方案：拆成几项，每项写明改哪里、怎么算做完，再列出需求里没写清的问题。方案显示在右侧“方案”里，这一轮到此为止。
+3. 用户答完问题点“就按这个做”，或者在聊天里同意，才开始改代码。要调整就直接说，它会重写方案，做完的项保留。
+4. 做完以后按每一项的验收标准逐条验，通过还是没通过、怎么验的都记在方案里。没写怎么验的，不能标成通过。
+
+“先确认再动手”由程序保证的是：第一版方案总要等确认，写完方案的那一轮不再做别的，写好以后用户没说过话就不能记成同意。确认之前，派给子 Agent 的任务里会写明只读不改，这一条靠子 Agent 遵守，不是技术上的限制，所以最后把关的仍然是“改动”和推送前的审批。
+
+修一个明确的 bug 或者一两处小改动不写方案，直接做。一个对话同时只有一份方案。
+
+### 传文件
+
+把文件拖进输入框、粘贴，或者点回形针。一条消息最多 20 个，单个默认不超过 50 MB。文件存在沙箱的 `/workspace/uploads/`，子 Agent 能打开原件。
+
+| 文件 | 主 Agent 读到的 |
+| --- | --- |
+| Word（docx） | 标题、编号、表格、批注，图片另外取出来 |
+| PDF | 文字。扫描件没有文字，由子 Agent 看图 |
+| Excel（xlsx）、PPT（pptx） | 每个工作表、每一页的文字 |
+| Markdown、HTML、CSV、JSON、日志、代码等文本 | 全文，UTF-8 和 GBK 都认 |
+| 图片、设计稿 | 主 Agent 看不到，派子 Agent 去看 |
+| 压缩包 | 里面的文件列表 |
+| 其它，包括老的 `.doc`、`.xls` | 只有文件名和大小，由子 Agent 想办法打开 |
+
+需要登录才能看的在线文档，把链接发过来，在右侧浏览器里登录一次，由子 Agent 去读。读 PDF 用到 `pdftotext`，更新代码后需要重新构建沙箱镜像。
+
+### 项目
+
+经常一起用的仓库、它们的分支、网址和“怎么跑起来”的说明，可以存成一个项目。在仓库面板的“项目”里存，也可以让 Agent 存。新会话里点项目名，仓库就自动开始拉，不用等它拉完就能说话，要动手的活会等代码拉好。
+
+说明会发给主 Agent 和子 Agent，不要写密码和令牌。项目是工作台共用的，不存令牌，仓库还是用各个主机已经存好的令牌去拉。同名的项目会被更新。
+
 ## 代码仓库
 
-点输入框上方的“代码仓库”填地址，或者直接把地址发给 Agent。只认 HTTPS 地址和访问令牌，不绑定某一家 Git 服务。`git@主机:组/仓库`、`ssh://…` 和网页链接会自动换成 HTTPS 地址，`组/仓库` 当作 GitHub 上的。一个对话一个仓库，拉到 `/workspace/code/<仓库名>`。
+点输入框上方的“代码仓库”填地址，或者直接把地址发给 Agent。只认 HTTPS 地址和访问令牌，不绑定某一家 Git 服务。`git@主机:组/仓库`、`ssh://…` 和网页链接会自动换成 HTTPS 地址，`组/仓库` 当作 GitHub 上的。
+
+一个对话最多 8 个仓库，比如前端和后端，都拉到同一个沙箱的 `/workspace/code/<仓库名>`，由同一个子 Agent 一起改。重名时，后来的用 `<组>-<仓库名>`。
 
 | Git 服务 | 拉代码和推送 | 自动开 PR |
 | --- | --- | --- |
@@ -160,9 +201,11 @@ first_token_timeout_ms: 8000
 
 ### 看改动和提交
 
-右侧“改动”列出和起点相比的所有差异，包括子 Agent 自己提交过的、还没提交的和新建的文件。子 Agent 说改了什么，以这里为准。
+右侧“改动”按仓库列出和起点相比的所有差异，包括子 Agent 自己提交过的、还没提交的和新建的文件。子 Agent 说改了什么，以这里为准。
 
 提交时 `repo_deliver` 先在沙箱里提交到一个工作分支（默认 `agent/<标题>-<月日-时分>`），再弹审批卡片，写明推多少改动、推到哪个分支。用户同意后才推送，推的就是卡片上的那次提交。它不推起点分支，也不强推。再次提交会更新同一个分支和 PR；原来的 PR 已经合并或关闭时，开一个新的。
+
+几个仓库都有改动时，一张审批卡片列出全部，用户同意一次。每个仓库推同名的分支、各开一个 PR，说明里互相带上链接和合并顺序。其中一个推不上去，不影响其它的，回复里会分开说。
 
 提交的作者是令牌所属的账号；服务端不提供时用 `Sandbox Agent <agent@sandbox.local>`。
 
@@ -212,15 +255,22 @@ first_token_timeout_ms: 8000
 | POST | `/api/conversations` | 新建对话（`kind` 为 `main` 或 `side`） |
 | GET | `/api/conversations/{id}` | 消息、每轮的最终状态、正在进行的一轮，以及 `lastEventId` |
 | DELETE | `/api/conversations/{id}` | 删除对话 |
-| POST | `/api/conversations/{id}/messages` | 发消息。没有进行中的轮次就开始一轮，有就作为插话处理 |
+| POST | `/api/conversations/{id}/messages` | 发消息，`attachments` 是传好的文件 id。没有进行中的轮次就开始一轮，有就作为插话处理 |
 | GET | `/api/conversations/{id}/events` | SSE 事件流，用 `Last-Event-ID` 或 `?after=` 续上 |
 | POST | `/api/turns/{id}/stop` | 停止一轮，连同子 Agent |
 | POST | `/api/turns/{id}/background` | 把这一轮的活转到后台 |
 | GET | `/api/turns/{id}/steps` | 一轮的完整活动记录 |
 | GET | `/api/inbox` | 助手面板的数据：审批、后台任务、记忆、定时任务 |
 | POST | `/api/approvals/{id}` | 审批：`{"decision": "approve"}` 或 `"deny"`，可以带 `note`。填写卡片：`{"decision": "fill", "values": {"code": "…"}}`、`"deny"`（跳过）或 `"manual"`（自己去浏览器里弄） |
-| GET、POST、DELETE | `/api/conversations/{id}/repo` | 对话的代码仓库。POST 拉代码或更新：`{"url": "…", "branch": "…", "token": "…", "username": "…"}`，后三个可以不填。要令牌时返回 422，`needToken` 是主机名 |
-| GET | `/api/conversations/{id}/changes` | 仓库里的改动，带每个文件的 diff |
+| POST | `/api/conversations/{id}/files?name=…` | 传一个文件，请求体就是文件内容。返回的 `file.id` 放进消息的 `attachments` |
+| GET、DELETE | `/api/conversations/{id}/files/{fileId}` | 下载；删掉还没发出去的 |
+| GET、POST、DELETE | `/api/conversations/{id}/spec` | 方案。POST 表示用户同意：`{"answers": {"1": "…"}}`，返回的 `message` 当作用户的消息发出去，就会开始做 |
+| POST | `/api/conversations/{id}/project` | 用一个项目布置这个对话：`{"projectId": "…"}`，仓库在后台拉 |
+| GET、POST | `/api/projects` | 列出、保存项目：`{"name": "…", "repos": [{"url": "…", "branch": "…"}], "targetUrl": "…", "notes": "…"}` |
+| DELETE | `/api/projects/{id}` | 删除项目 |
+| GET、POST | `/api/conversations/{id}/repos` | 对话的代码仓库。POST 拉代码或更新：`{"url": "…", "branch": "…", "token": "…", "username": "…"}`，后三个可以不填。要令牌时返回 422，`needToken` 是主机名 |
+| DELETE | `/api/conversations/{id}/repos/{repoId}` | 不再关联这个仓库，沙箱里的文件还在 |
+| GET | `/api/conversations/{id}/changes` | 每个仓库的改动，带每个文件的 diff |
 | GET | `/api/git/connections` | 存了令牌的主机，不含令牌 |
 | DELETE | `/api/git/connections/{id}` | 删掉一个主机的令牌 |
 | POST | `/api/jobs/{id}/stop` | 停掉后台任务 |
@@ -233,7 +283,7 @@ first_token_timeout_ms: 8000
 
 会话的 id 就是它的对话 id，第一次打开时自动创建，并驱动这个会话的沙箱和实时浏览器。其他对话需要动手时会自动创建一个沙箱。
 
-事件流里的事件：`turn.start`、`status`（阶段、标题、工具条、步数）、`step`（活动记录，开始和结束各一次）、`reply.delta`、`reply.reset`（先流出的文字后面跟了工具调用，前端清掉）、`turn.end`、`message`（插话、对插话的回答和通知）、`job`、`approval`、`repo`（代码仓库拉取、改动、推送后的状态）、`inbox`（助手面板的数据变了，重新取一次），以及 `resync`（错过的事件已经找不回，比如 BFF 重启过，前端重新加载对话）。
+事件流里的事件：`turn.start`、`status`（阶段、标题、工具条、步数）、`step`（活动记录，开始和结束各一次）、`reply.delta`、`reply.reset`（先流出的文字后面跟了工具调用，前端清掉）、`turn.end`、`message`（插话、对插话的回答和通知）、`job`、`approval`、`repos`（代码仓库拉取、改动、推送后的状态）、`spec`（方案写好、确认、有进展）、`project`（对话用上了一个项目）、`inbox`（助手面板的数据变了，重新取一次），以及 `resync`（错过的事件已经找不回，比如 BFF 重启过，前端重新加载对话）。
 
 数据存在 `QA_DATA_DIR/agent.db`（SQLite，用 Node 22.13 起自带的 `node:sqlite`）。BFF 重启时，没跑完的轮次记为出错。
 

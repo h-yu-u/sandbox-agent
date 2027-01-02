@@ -1,13 +1,14 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue';
-import type { ChangedFile, Changes, Repo } from '../types/agent';
+import type { ChangedFile, Changes, Repo, RepoChanges } from '../types/agent';
 import { parsePatch, type PatchRow } from '../utils/patch';
 import AgentIcon from './AgentIcon.vue';
 
-// What changed in the code, file by file, before it goes anywhere.
+// What changed in the code, repository by repository and file by file,
+// before it goes anywhere.
 const props = defineProps<{
-  repo: Repo | null;
-  changes: Changes | null;
+  repos: Repo[];
+  changes: RepoChanges[] | null;
   loading: boolean;
   error: string | null;
   busy: boolean;
@@ -18,22 +19,45 @@ const emit = defineEmits<{ refresh: []; addRepo: []; deliver: [] }>();
 const ROWS = 400;
 const LABELS: Record<ChangedFile['status'], string> = { added: '新增', modified: '修改', deleted: '删除', renamed: '改名' };
 
+interface Group {
+  repo: Repo;
+  changes: Changes | null;
+  error: string | null;
+  files: { key: string; file: ChangedFile; rows: PatchRow[] }[];
+}
+
 const closed = ref<Record<string, boolean>>({});
 const whole = ref<Record<string, boolean>>({});
 
-const files = computed(() => props.changes?.files ?? []);
-const rows = computed<Record<string, PatchRow[]>>(() => Object.fromEntries(files.value.map((f) => [f.path, f.patch ? parsePatch(f.patch) : []])));
-const request = computed(() => props.repo?.request ?? null);
+const ready = computed(() => props.repos.filter((r) => r.state === 'ready'));
+const cloning = computed(() => props.repos.find((r) => r.state === 'cloning') ?? null);
+const groups = computed<Group[]>(() =>
+  ready.value.map((repo) => {
+    const own = props.changes?.find((c) => c.repoId === repo.id);
+    return {
+      repo,
+      changes: own?.changes ?? null,
+      error: own?.error ?? null,
+      files: (own?.changes?.files ?? []).map((file) => ({ key: `${repo.id}:${file.path}`, file, rows: file.patch ? parsePatch(file.patch) : [] })),
+    };
+  }),
+);
+/** With several repositories, one without changes is only named. */
+const shownGroups = computed(() => (groups.value.length > 1 ? groups.value.filter((g) => g.files.length || g.error) : groups.value));
+const untouched = computed(() => (groups.value.length > 1 ? groups.value.filter((g) => g.changes && !g.files.length) : []));
+const total = computed(() => ({
+  files: groups.value.reduce((n, g) => n + g.files.length, 0),
+  additions: groups.value.reduce((n, g) => n + (g.changes?.additions ?? 0), 0),
+  deletions: groups.value.reduce((n, g) => n + (g.changes?.deletions ?? 0), 0),
+}));
+/** Something here is in no pull request yet. */
+const waiting = computed(() => groups.value.filter((g) => g.files.length && (!g.repo.request || g.changes?.dirty)));
+const single = computed(() => (ready.value.length === 1 ? groups.value[0] : null));
 
 /** Long lists start closed, so the file names stay in view. */
-const isOpen = (path: string): boolean => !(closed.value[path] ?? files.value.length > 12);
-function toggle(path: string): void {
-  closed.value = { ...closed.value, [path]: isOpen(path) };
-}
-
-function shown(path: string): PatchRow[] {
-  const all = rows.value[path] ?? [];
-  return whole.value[path] ? all : all.slice(0, ROWS);
+const isOpen = (key: string): boolean => !(closed.value[key] ?? total.value.files > 12);
+function toggle(key: string): void {
+  closed.value = { ...closed.value, [key]: isOpen(key) };
 }
 
 function emptyReason(f: ChangedFile): string {
@@ -44,8 +68,10 @@ function emptyReason(f: ChangedFile): string {
 }
 
 watch(
-  () => props.repo?.url,
-  () => {
+  () => props.repos.map((r) => r.id).join(),
+  (now, before) => {
+    // Another conversation, not one more repository.
+    if (before && now.startsWith(before)) return;
     closed.value = {};
     whole.value = {};
   },
@@ -54,68 +80,82 @@ watch(
 
 <template>
   <div class="changes-pane">
-    <div v-if="!repo || repo.state !== 'ready'" class="changes-empty">
-      <p class="changes-empty-title">{{ repo?.state === 'cloning' ? `正在拉 ${repo.path}…` : '还没有代码仓库' }}</p>
-      <p class="muted">{{ repo?.state === 'cloning' ? '拉好以后，改动会显示在这里。' : '加一个仓库，Agent 改了哪些代码会显示在这里，你看过再提交。' }}</p>
-      <button v-if="repo?.state !== 'cloning'" type="button" class="btn-primary" @click="emit('addRepo')">添加代码仓库</button>
+    <div v-if="!ready.length" class="changes-empty">
+      <p class="changes-empty-title">{{ cloning ? `正在拉 ${cloning.path}…` : '还没有代码仓库' }}</p>
+      <p class="muted">{{ cloning ? '拉好以后，改动会显示在这里。' : '加上要改的仓库，Agent 改了哪些代码会显示在这里，你看过再提交。' }}</p>
+      <button v-if="!cloning" type="button" class="btn-primary" @click="emit('addRepo')">添加代码仓库</button>
     </div>
 
     <template v-else>
       <header class="changes-head">
         <div class="changes-title">
-          <h2>{{ repo.path }}</h2>
+          <h2>{{ single ? single.repo.path : `${ready.length} 个仓库` }}</h2>
           <p class="changes-sub">
-            <span>{{ changes?.branch || repo.baseBranch }}</span>
-            <span v-if="changes?.branch && changes.branch !== repo.baseBranch">→ {{ repo.baseBranch }}</span>
-            <template v-if="files.length">
-              <span>{{ files.length }} 个文件</span>
-              <span class="plus">+{{ changes?.additions }}</span>
-              <span class="minus">−{{ changes?.deletions }}</span>
+            <template v-if="single">
+              <span>{{ single.changes?.branch || single.repo.baseBranch }}</span>
+              <span v-if="single.changes?.branch && single.changes.branch !== single.repo.baseBranch">→ {{ single.repo.baseBranch }}</span>
             </template>
+            <template v-if="total.files">
+              <span>{{ total.files }} 个文件</span>
+              <span class="plus">+{{ total.additions }}</span>
+              <span class="minus">−{{ total.deletions }}</span>
+            </template>
+            <span v-else-if="!single">{{ ready.map((r) => r.path).join('、') }}</span>
           </p>
         </div>
         <div class="changes-actions">
-          <a v-if="request" class="btn-secondary changes-request" :href="request.url" target="_blank" rel="noopener noreferrer">{{ request.kind }} #{{ request.number }} ↗</a>
+          <a v-if="single?.repo.request" class="btn-secondary changes-request" :href="single.repo.request.url" target="_blank" rel="noopener noreferrer">{{ single.repo.request.kind }} #{{ single.repo.request.number }} ↗</a>
           <button type="button" class="btn-secondary" :disabled="loading" @click="emit('refresh')">{{ loading ? '读取中…' : '刷新' }}</button>
-          <button v-if="files.length && (!request || changes?.dirty)" type="button" class="btn-primary" :disabled="busy" title="会先让你确认，再推送" @click="emit('deliver')">
-            {{ request ? '更新到 ' + request.kind : '提交并开 PR' }}
+          <button v-if="waiting.length" type="button" class="btn-primary" :disabled="busy" title="会先让你确认，再推送" @click="emit('deliver')">
+            {{ waiting.every((g) => g.repo.request) ? `更新到 ${waiting[0].repo.request?.kind}` : '提交并开 PR' }}
           </button>
         </div>
       </header>
 
       <p v-if="error" class="changes-error" role="alert">{{ error }}</p>
-      <div v-else-if="!files.length" class="changes-empty">
+      <div v-else-if="!shownGroups.some((g) => g.files.length || g.error)" class="changes-empty">
         <p class="changes-empty-title">{{ changes ? '还没有改动' : '正在读取改动…' }}</p>
         <p class="muted">Agent 改了代码，这里会列出每个文件改了什么。</p>
       </div>
 
       <div v-else class="changes-list">
-        <p v-if="changes?.truncated" class="muted">改动很大，只显示了一部分内容。</p>
-        <article v-for="f in files" :key="f.path" class="change-file">
-          <button type="button" class="change-name" :aria-expanded="isOpen(f.path)" @click="toggle(f.path)">
-            <AgentIcon name="chevron" :size="13" class="change-caret" :class="{ open: isOpen(f.path) }" />
-            <span class="change-path"><span v-if="f.from" class="change-from">{{ f.from }} → </span>{{ f.path }}</span>
-            <span class="change-kind" :class="f.status">{{ LABELS[f.status] }}</span>
-            <span v-if="!f.binary" class="change-count"><span class="plus">+{{ f.additions }}</span> <span class="minus">−{{ f.deletions }}</span></span>
-          </button>
-          <template v-if="isOpen(f.path)">
-            <div v-if="rows[f.path].length" class="change-body">
-              <table class="change-table">
-                <tbody>
-                  <tr v-for="(r, i) in shown(f.path)" :key="i" :class="r.kind">
-                    <td class="num">{{ r.before ?? '' }}</td>
-                    <td class="num">{{ r.after ?? '' }}</td>
-                    <td class="code">{{ r.text }}</td>
-                  </tr>
-                </tbody>
-              </table>
-              <button v-if="!whole[f.path] && rows[f.path].length > ROWS" type="button" class="change-more" @click="whole = { ...whole, [f.path]: true }">
-                显示剩下的 {{ rows[f.path].length - ROWS }} 行
-              </button>
-            </div>
-            <p v-else class="change-none">{{ emptyReason(f) }}</p>
-          </template>
-        </article>
+        <section v-for="g in shownGroups" :key="g.repo.id" class="change-group" :aria-label="g.repo.path">
+          <header v-if="!single" class="group-head">
+            <AgentIcon name="git" :size="14" />
+            <h3>{{ g.repo.path }}</h3>
+            <span class="group-branch">{{ g.changes?.branch || g.repo.baseBranch }}<template v-if="g.changes?.branch && g.changes.branch !== g.repo.baseBranch"> → {{ g.repo.baseBranch }}</template></span>
+            <span v-if="g.changes" class="change-count"><span class="plus">+{{ g.changes.additions }}</span> <span class="minus">−{{ g.changes.deletions }}</span></span>
+            <a v-if="g.repo.request" class="text-link group-request" :href="g.repo.request.url" target="_blank" rel="noopener noreferrer">{{ g.repo.request.kind }} #{{ g.repo.request.number }} ↗</a>
+          </header>
+          <p v-if="g.error" class="group-error" role="alert">{{ g.error }}</p>
+          <p v-if="g.changes?.truncated" class="muted">改动很大，只显示了一部分内容。</p>
+          <article v-for="{ key, file: f, rows } in g.files" :key="key" class="change-file">
+            <button type="button" class="change-name" :aria-expanded="isOpen(key)" @click="toggle(key)">
+              <AgentIcon name="chevron" :size="13" class="change-caret" :class="{ open: isOpen(key) }" />
+              <span class="change-path"><span v-if="f.from" class="change-from">{{ f.from }} → </span>{{ f.path }}</span>
+              <span class="change-kind" :class="f.status">{{ LABELS[f.status] }}</span>
+              <span v-if="!f.binary" class="change-count"><span class="plus">+{{ f.additions }}</span> <span class="minus">−{{ f.deletions }}</span></span>
+            </button>
+            <template v-if="isOpen(key)">
+              <div v-if="rows.length" class="change-body">
+                <table class="change-table">
+                  <tbody>
+                    <tr v-for="(r, i) in whole[key] ? rows : rows.slice(0, ROWS)" :key="i" :class="r.kind">
+                      <td class="num">{{ r.before ?? '' }}</td>
+                      <td class="num">{{ r.after ?? '' }}</td>
+                      <td class="code">{{ r.text }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+                <button v-if="!whole[key] && rows.length > ROWS" type="button" class="change-more" @click="whole = { ...whole, [key]: true }">
+                  显示剩下的 {{ rows.length - ROWS }} 行
+                </button>
+              </div>
+              <p v-else class="change-none">{{ emptyReason(f) }}</p>
+            </template>
+          </article>
+        </section>
+        <p v-if="untouched.length" class="muted">没有改动：{{ untouched.map((g) => g.repo.path).join('、') }}</p>
       </div>
     </template>
   </div>
@@ -212,6 +252,46 @@ watch(
 
 .changes-list .muted {
   margin: 0;
+}
+
+.change-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.change-group + .change-group {
+  margin-top: 12px;
+}
+
+.group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  color: var(--text-muted);
+}
+
+.group-head h3 {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.group-branch,
+.group-request {
+  font-size: 12px;
+}
+
+.group-request {
+  margin-left: auto;
+}
+
+.group-error {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--err);
 }
 
 .plus {

@@ -50,6 +50,17 @@ describe('checkRequestAccess', () => {
     ).toMatch(/Content-Type/);
   });
 
+  it('takes the bytes of a file where files are uploaded, and nowhere else', () => {
+    const post = (url: string, type: string, extra: object = {}) =>
+      checkRequestAccess(access, { method: 'POST', url, headers: { host: '127.0.0.1:8787', 'content-type': type, 'content-length': '10', ...extra } });
+    const upload = '/api/conversations/qa_1/files?name=PRD.docx';
+    expect(post(upload, 'application/octet-stream')).toBeNull();
+    expect(post(upload, 'application/octet-stream', { origin: 'https://evil.example' })).toMatch(/Origin/);
+    // What a form on another site could send.
+    for (const type of ['text/plain', 'multipart/form-data; boundary=x', 'application/x-www-form-urlencoded']) expect(post(upload, type)).toMatch(/Content-Type/);
+    for (const url of ['/api/conversations/qa_1/messages', '/api/conversations/qa_1/files/x', '/api/projects?x=/files']) expect(post(url, 'application/octet-stream')).toMatch(/Content-Type/);
+  });
+
   it('requires the token when one is configured', () => {
     const cfg = { ...access, accessToken: 's3cret' };
     expect(checkRequestAccess(cfg, ok)).toBe('Unauthorized');

@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentStep, Approval, Changes, ConversationDetail, GitConnection, Inbox, Memory, Repo, Schedule } from '../types/agent';
+import type { AgentEvent, AgentStep, Approval, Attachment, ConversationDetail, GitConnection, Inbox, Memory, Project, Repo, RepoChanges, Schedule, Spec } from '../types/agent';
 
 /** What the server answered instead. */
 export class ApiError extends Error {
@@ -37,10 +37,28 @@ export function getConversation(id: string): Promise<ConversationDetail> {
 
 export function postMessage(
   id: string,
-  body: { content: string; clientId: string; harness?: string; model?: string; targetUrl?: string },
+  body: { content: string; clientId: string; attachments?: string[]; harness?: string; model?: string; targetUrl?: string },
 ): Promise<{ turnId: string; userMessageId: string; interjected: boolean }> {
   return json(`/api/conversations/${enc(id)}/messages`, { method: 'POST', body: JSON.stringify(body) });
 }
+
+/** Puts a file into the conversation's sandbox. The body is the file itself. */
+export async function uploadFile(conversationId: string, name: string, file: Blob, signal?: AbortSignal): Promise<Attachment> {
+  const res = await json<{ file: Attachment }>(`/api/conversations/${enc(conversationId)}/files?name=${enc(name)}`, {
+    method: 'POST',
+    body: file,
+    headers: { 'Content-Type': 'application/octet-stream' },
+    signal,
+  });
+  return res.file;
+}
+
+/** Takes back a file that was not sent with a message. */
+export async function removeFile(conversationId: string, fileId: string): Promise<void> {
+  await json(`/api/conversations/${enc(conversationId)}/files/${enc(fileId)}`, { method: 'DELETE' });
+}
+
+export const fileUrl = (conversationId: string, fileId: string): string => `/api/conversations/${enc(conversationId)}/files/${enc(fileId)}`;
 
 export async function stopTurn(turnId: string): Promise<void> {
   await json(`/api/turns/${enc(turnId)}/stop`, { method: 'POST' });
@@ -77,17 +95,44 @@ export interface OpenRepoInput {
   username?: string;
 }
 
-/** Fetches a repository into the conversation's sandbox, or updates the one that is there. */
+/** Fetches a repository into the conversation's sandbox, or updates it when it is there. */
 export function openRepo(conversationId: string, input: OpenRepoInput): Promise<{ repo: Repo; note: string }> {
-  return json(`/api/conversations/${enc(conversationId)}/repo`, { method: 'POST', body: JSON.stringify(input) });
+  return json(`/api/conversations/${enc(conversationId)}/repos`, { method: 'POST', body: JSON.stringify(input) });
 }
 
-export async function removeRepo(conversationId: string): Promise<void> {
-  await json(`/api/conversations/${enc(conversationId)}/repo`, { method: 'DELETE' });
+export async function removeRepo(conversationId: string, repoId: string): Promise<void> {
+  await json(`/api/conversations/${enc(conversationId)}/repos/${enc(repoId)}`, { method: 'DELETE' });
 }
 
-export async function fetchChanges(conversationId: string): Promise<Changes | null> {
-  return (await json<{ changes: Changes | null }>(`/api/conversations/${enc(conversationId)}/changes`)).changes;
+export async function fetchProjects(): Promise<Project[]> {
+  return (await json<{ projects: Project[] }>('/api/projects')).projects;
+}
+
+/** Saves a project; one of the same name is replaced. `conversationId` becomes part of it. */
+export async function saveProject(input: { name: string; notes: string; targetUrl: string; repos: { url: string; branch: string }[]; conversationId?: string }): Promise<Project> {
+  return (await json<{ project: Project }>('/api/projects', { method: 'POST', body: JSON.stringify(input) })).project;
+}
+
+export async function deleteProject(id: string): Promise<void> {
+  await json(`/api/projects/${enc(id)}`, { method: 'DELETE' });
+}
+
+/** Sets a conversation up from a project. The repositories follow as events. */
+export async function applyProject(conversationId: string, projectId: string): Promise<Project> {
+  return (await json<{ project: Project }>(`/api/conversations/${enc(conversationId)}/project`, { method: 'POST', body: JSON.stringify({ projectId }) })).project;
+}
+
+/** Agrees to the plan. The answer holds what to say in the chat, which is what starts the work. */
+export function agreeSpec(conversationId: string, answers: Record<string, string>): Promise<{ spec: Spec; message: string }> {
+  return json(`/api/conversations/${enc(conversationId)}/spec`, { method: 'POST', body: JSON.stringify({ answers }) });
+}
+
+export async function dropSpec(conversationId: string): Promise<void> {
+  await json(`/api/conversations/${enc(conversationId)}/spec`, { method: 'DELETE' });
+}
+
+export async function fetchChanges(conversationId: string): Promise<RepoChanges[]> {
+  return (await json<{ changes: RepoChanges[] }>(`/api/conversations/${enc(conversationId)}/changes`)).changes;
 }
 
 export async function fetchGitConnections(): Promise<GitConnection[]> {

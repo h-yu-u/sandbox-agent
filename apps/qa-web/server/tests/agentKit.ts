@@ -2,6 +2,7 @@
 // back harness output, and the whole agent wired around them.
 import { ApprovalCenter } from '../src/agent/approvals.js';
 import { EventHub } from '../src/agent/events.js';
+import { FileService, type FileSandbox } from '../src/agent/files/service.js';
 import { loadPersona } from '../src/agent/index.js';
 import { GitConnections } from '../src/agent/git/connections.js';
 import { SecretBox } from '../src/agent/git/secrets.js';
@@ -13,12 +14,17 @@ import type { ModelConfig } from '../src/agent/model/config.js';
 import { ModelRouter } from '../src/agent/model/router.js';
 import type { ChatModel, ModelDelta, ModelRequest } from '../src/agent/model/types.js';
 import { AgentRuntime, type RuntimeDeps } from '../src/agent/runtime.js';
+import { ProjectBook } from '../src/agent/projects.js';
 import { Scheduler } from '../src/agent/scheduler.js';
+import { SpecBook } from '../src/agent/spec.js';
 import { AgentStore } from '../src/agent/store.js';
 import { assistantTools } from '../src/agent/tools/assistant.js';
 import { builtinTools } from '../src/agent/tools/builtin.js';
+import { fileTools } from '../src/agent/tools/files.js';
 import { ToolRegistry, type ToolResult } from '../src/agent/tools/registry.js';
+import { projectTools } from '../src/agent/tools/project.js';
 import { repoTools } from '../src/agent/tools/repo.js';
+import { specTools } from '../src/agent/tools/spec.js';
 import type { AgentEvent, Job } from '../src/agent/types.js';
 
 export class ScriptedModel implements ChatModel {
@@ -88,6 +94,9 @@ export class FakeSandbox {
   async killProcess(_sb: string, p: string) {
     this.killed.push(p);
   }
+  async writeFile(_sb: string, p: string, bytes: Buffer) {
+    this.files[p] = bytes.toString();
+  }
   async deleteFile(_sb: string, p: string) {
     delete this.files[p];
   }
@@ -123,6 +132,8 @@ export interface SetupOptions {
   targetUrl?: string;
   /** Where Git commands run, when a test needs them to. */
   git?: { sandbox: GitSandbox; root: string; shm: string };
+  /** Where uploads go, when a test needs them read. */
+  uploads?: { sandbox: FileSandbox; root: string; maxBytes?: number };
   /** Another store, e.g. one reopened from disk. */
   store?: AgentStore;
 }
@@ -156,15 +167,29 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
     detect: async () => 'gitea',
     whoami: async () => ({ login: 'yu', name: 'Yu', email: 'yu@corp' }),
   });
+  const described: { path: string; number: number; body: string }[] = [];
   const repos = new RepoService({
     store,
     connections,
     workspace: new RepoWorkspace(opts.git?.sandbox ?? sandbox, opts.git),
     sandboxOf: async () => 'sb',
     busy: (conv) => jobs.active(conv.id).length > 0,
-    onChange: (repo, conversationId) => hub.emit(conversationId, { type: 'repo', repo }),
-    request: async () => ({ url: 'https://git.corp/team/shop/pulls/3', number: 3 }),
+    onChange: (list, conversationId) => hub.emit(conversationId, { type: 'repos', repos: list }),
+    request: async (_h, input) => ({ url: `https://git.corp/${input.path}/pulls/3`, number: 3, created: true }),
+    describe: async (_h, input) => {
+      described.push(input);
+      return true;
+    },
   });
+  const files = new FileService({ store, sandbox, sandboxOf: async () => 'sb', ...opts.uploads });
+  const urls: Record<string, string> = {};
+  const projects = new ProjectBook({
+    store,
+    openAll: (conv, list) => repos.openAll(conv, list),
+    setTargetUrl: (conv, to) => void (urls[conv.id] = to),
+    onChange: (project, conversationId) => hub.emit(conversationId, { type: 'project', project }),
+  });
+  const specs = new SpecBook(store, (spec, conversationId) => hub.emit(conversationId, { type: 'spec', spec }));
   const memory = new MemoryBook(store);
   const scheduler = new Scheduler(store, async () => ({ status: 'done', summary: '' }), { timezone: 'Asia/Taipei' });
   const tools = new ToolRegistry().register(
@@ -175,8 +200,14 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
       sandboxes: { resolve: async () => ({ sandboxId: 'sb', targetUrl, setRunning: (p) => running.push(p) }) },
       backgroundAfterMs: opts.backgroundAfterMs,
       repos,
+      files,
+      specs,
+      projects,
     }),
+    ...fileTools({ files }),
+    ...specTools({ specs }),
     ...repoTools({ repos, connections }),
+    ...projectTools({ projects, repos, targetUrl: (conv) => urls[conv.id] ?? targetUrl }),
     ...assistantTools({ store, memory, scheduler, targetUrl: () => targetUrl }),
   );
   const runtime: AgentRuntime = new AgentRuntime({
@@ -194,12 +225,12 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
   if (!store.getConversation('qa_1')) store.createConversation({ id: 'qa_1', kind: 'side', title: 't', qaSessionId: 'qa_1' });
   const events: AgentEvent[] = [];
   hub.subscribe('qa_1', null, (e) => events.push(e));
-  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, repos, connections, backgroundDone };
+  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, repos, described, connections, files, specs, projects, urls, backgroundDone };
 }
 
-/** Waits for something to become true, for at most a second. */
+/** Waits for something to become true, for a few seconds at most. */
 export async function until(check: () => unknown, what = 'condition'): Promise<void> {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < 800; i++) {
     if (check()) return;
     await new Promise((r) => setTimeout(r, 5));
   }

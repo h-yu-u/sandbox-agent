@@ -197,6 +197,18 @@ button:disabled {
   color: var(--err);
 }
 
+.context-chip.spec-chip {
+  flex: none;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-chip.spec-chip.draft {
+  border-color: #fcd9a0;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
 .context-chip > svg,
 .context-url > svg {
   flex: none;
@@ -285,6 +297,11 @@ button:disabled {
   padding-top: 8px;
 }
 
+/* Read from the top, unlike a conversation. */
+.chat-scroll.empty {
+  flex-direction: column;
+}
+
 .empty-title {
   margin: 0 0 6px;
   font-size: 15px;
@@ -296,6 +313,48 @@ button:disabled {
   font-size: 13px;
   line-height: 1.55;
   color: var(--text-muted);
+}
+
+.project-start {
+  margin-bottom: 16px;
+}
+
+.start-title {
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.start-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.start-chip {
+  min-height: 34px;
+  padding: 0 12px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+}
+
+.start-chip span {
+  margin-left: 7px;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.start-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .scenario-grid {
@@ -630,6 +689,10 @@ button:disabled {
   border-color: #c7d7fe;
 }
 
+.message-item.assistant .extra-files {
+  align-self: flex-end;
+}
+
 .message-item.assistant .message-bubble.extra.aside {
   background: var(--surface-subtle);
   border-color: transparent;
@@ -867,6 +930,11 @@ button:disabled {
 .tab-badge.info {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.tab-badge.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .tab-badge.passed {

@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, ref } from 'vue';
 import * as api from '../services/agentApi';
-import type { AgentEvent, AgentMessage, Approval, ChatItem, ConversationDetail, Job, Repo, TurnTrigger, TurnView } from '../types/agent';
+import type { AgentEvent, AgentMessage, Approval, Attachment, ChatItem, ConversationDetail, Job, Project, Repo, Spec, TurnTrigger, TurnView } from '../types/agent';
 
 const isLocal = (m: AgentMessage): boolean => m.id.startsWith('local_');
 const isActive = (j: Job): boolean => j.background && (j.state === 'running' || j.state === 'queued');
@@ -10,13 +10,15 @@ const isActive = (j: Job): boolean => j.background && (j.state === 'running' || 
  * stream, and keeps one TurnView per turn (status card, activity log, reply).
  * Messages sent while a turn runs join that turn.
  */
-export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; onInbox?: () => void } = {}) {
+export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; onInbox?: () => void; onProject?: (project: Project) => void } = {}) {
   const conversationId = ref<string | null>(null);
   const messages = ref<AgentMessage[]>([]);
   const turns = ref<Record<string, TurnView>>({});
   const jobs = ref<Job[]>([]);
   const approvals = ref<Approval[]>([]);
-  const repo = ref<Repo | null>(null);
+  const repos = ref<Repo[]>([]);
+  const spec = ref<Spec | null>(null);
+  const project = ref<Project | null>(null);
   const runningTurnId = ref<string | null>(null);
   const sending = ref(false);
   const error = ref<string | null>(null);
@@ -86,7 +88,9 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     messages.value = d.messages;
     jobs.value = d.jobs;
     approvals.value = d.approvals;
-    repo.value = d.repo ?? null;
+    repos.value = d.repos;
+    spec.value = d.spec;
+    project.value = d.project;
     const next: Record<string, TurnView> = {};
     for (const t of d.turns) {
       next[t.id] = {
@@ -131,7 +135,9 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     turns.value = {};
     jobs.value = [];
     approvals.value = [];
-    repo.value = null;
+    repos.value = [];
+    spec.value = null;
+    project.value = null;
     runningTurnId.value = null;
     sending.value = false;
     error.value = null;
@@ -246,8 +252,15 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
         approvals.value = ev.approval.state === 'pending' ? [...rest, ev.approval] : rest;
         break;
       }
-      case 'repo':
-        repo.value = ev.repo;
+      case 'repos':
+        repos.value = ev.repos;
+        break;
+      case 'spec':
+        spec.value = ev.spec;
+        break;
+      case 'project':
+        project.value = ev.project;
+        options.onProject?.(ev.project);
         break;
       case 'inbox':
         options.onInbox?.();
@@ -267,6 +280,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
               role: 'assistant',
               kind: 'chat',
               content: t.reply.trim(),
+              attachments: [],
               createdAt: t.endedAt,
             });
           }
@@ -282,10 +296,10 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
   }
 
   /** Sends a message. While a turn runs it joins that turn. */
-  async function send(content: string, extra: { harness?: string; model?: string; targetUrl?: string } = {}): Promise<boolean> {
+  async function send(content: string, extra: { harness?: string; model?: string; targetUrl?: string } = {}, files: Attachment[] = []): Promise<boolean> {
     const id = conversationId.value;
     const text = content.trim();
-    if (!id || !text) return false;
+    if (!id || (!text && !files.length)) return false;
     error.value = null;
     const joins = runningTurnId.value;
     if (!joins) sending.value = true;
@@ -297,12 +311,13 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
       role: 'user',
       kind: joins ? 'interject' : 'chat',
       content: text,
+      attachments: files,
       createdAt: new Date().toISOString(),
     });
     // The reactive copy: changes to it re-render.
     const pending = messages.value[messages.value.length - 1];
     try {
-      const res = await api.postMessage(id, { content: text, clientId, ...extra });
+      const res = await api.postMessage(id, { content: text, clientId, ...(files.length ? { attachments: files.map((f) => f.id) } : {}), ...extra });
       if (conversationId.value !== id) return true;
       // Usually the stream brought the stored message already; if not, take it from the answer.
       if (isLocal(pending)) {
@@ -354,7 +369,9 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     turns,
     items,
     jobs,
-    repo,
+    repos,
+    spec,
+    project,
     looseApprovals,
     runningTurnId,
     isRunning,

@@ -1,12 +1,13 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import * as agentApi from '../services/agentApi';
 import * as api from '../services/qaApi';
-import type { Changes } from '../types/agent';
+import type { Project, RepoChanges } from '../types/agent';
 import type { HarnessKind, HealthResponse, QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
 import { useAgentChat } from './useAgentChat';
 import { useInbox } from './useInbox';
+import { useUploads } from './useUploads';
 
-export type RightTab = 'browser' | 'changes' | 'report' | 'replay' | 'dev';
+export type RightTab = 'browser' | 'spec' | 'changes' | 'report' | 'replay' | 'dev';
 
 /** What the server calls a session nobody named; the first message names it. */
 const UNNAMED = '新会话';
@@ -24,7 +25,7 @@ export function useQaStudio() {
   const workspaceFiles = ref<WorkspaceFileEntry[]>([]);
   const replay = ref<ReplayOverview | null>(null);
   const replayOutput = ref('');
-  const changes = ref<Changes | null>(null);
+  const changes = ref<RepoChanges[] | null>(null);
   const isLoadingChanges = ref(false);
   const changesError = ref<string | null>(null);
   const repoPanelOpen = ref(false);
@@ -41,6 +42,11 @@ export function useQaStudio() {
   // The chat goes to the main agent: one conversation per session (same id).
   const agent = useAgentChat({
     onInbox: () => void inbox.refresh(),
+    onProject: (project) => {
+      // Set on the server already. Here too, or the next message would put the old one back.
+      if (project.targetUrl) targetUrlInput.value = project.targetUrl;
+      void refreshProjects();
+    },
     onTurnEnd: () => {
       void refreshReport();
       if (activeTab.value === 'dev') void refreshFiles();
@@ -62,11 +68,52 @@ export function useQaStudio() {
     if (reason) activeTab.value = 'browser';
   });
 
+  const uploads = useUploads(async () => (activeSession.value ?? (await createNewSession()))?.id ?? null);
+
+  // A new plan comes to the front: the work waits for it. Without one its tab is gone.
+  watch(
+    () => [agent.conversationId.value, agent.spec.value?.state === 'draft' ? agent.spec.value.version : null, !!agent.spec.value] as const,
+    ([id, version, there], [idBefore, versionBefore]) => {
+      if (!there && activeTab.value === 'spec') activeTab.value = 'browser';
+      else if (version && (id !== idBefore || version !== versionBefore) && !activeNeedHuman.value) activeTab.value = 'spec';
+    },
+  );
+
+  const isAgreeing = ref(false);
+  async function agreeSpec(answers: Record<string, string>): Promise<void> {
+    const id = agent.conversationId.value;
+    if (!id || isAgreeing.value) return;
+    isAgreeing.value = true;
+    try {
+      const res = await agentApi.agreeSpec(id, answers);
+      if (agent.conversationId.value !== id) return;
+      agent.spec.value = res.spec;
+      await sendPrompt(res.message);
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '没有记下来，再试一次';
+    } finally {
+      isAgreeing.value = false;
+    }
+  }
+
+  async function dropSpec(): Promise<void> {
+    const id = agent.conversationId.value;
+    if (!id) return;
+    try {
+      await agentApi.dropSpec(id);
+      if (agent.conversationId.value === id) agent.spec.value = null;
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '没删掉，再试一次';
+    }
+  }
+
+  const countFiles = (list: RepoChanges[] | null): number => (list ?? []).reduce((n, c) => n + (c.changes?.files.length ?? 0), 0);
+
   let changesSeq = 0;
   /** Reads what changed in the code. Quiet: a poll, which shows no spinner and no error. */
   async function refreshChanges(quiet = false): Promise<void> {
     const id = agent.conversationId.value;
-    if (!id || agent.repo.value?.state !== 'ready') {
+    if (!id || !agent.repos.value.some((r) => r.state === 'ready')) {
       changes.value = null;
       return;
     }
@@ -75,7 +122,7 @@ export function useQaStudio() {
     try {
       const next = await agentApi.fetchChanges(id);
       if (seq !== changesSeq || id !== agent.conversationId.value) return;
-      const first = !!next?.files.length && !!changes.value && !changes.value.files.length;
+      const first = countFiles(next) > 0 && !!changes.value && !countFiles(changes.value);
       changes.value = next;
       changesError.value = null;
       // The first change of a conversation brings its view to the front.
@@ -87,11 +134,11 @@ export function useQaStudio() {
     }
   }
 
-  // The server says so whenever the repository was fetched, worked on or pushed.
+  // The server says so whenever a repository was fetched, worked on or pushed.
   watch(
-    () => [agent.conversationId.value, agent.repo.value?.url, agent.repo.value?.state, agent.repo.value?.updatedAt].join(' '),
+    () => [agent.conversationId.value, ...agent.repos.value.filter((r) => r.state === 'ready').map((r) => `${r.id}@${r.updatedAt}`)].join(' '),
     (_now, before) => {
-      if (!before?.startsWith(`${agent.conversationId.value} `)) changes.value = null;
+      if (before?.split(' ')[0] !== String(agent.conversationId.value ?? '')) changes.value = null;
       void refreshChanges(!!changes.value);
     },
   );
@@ -104,16 +151,65 @@ export function useQaStudio() {
     const session = activeSession.value ?? (await createNewSession());
     if (!session) throw new Error(errorMessage.value ?? '创建沙箱失败');
     const res = await agentApi.openRepo(session.id, input);
-    if (agent.conversationId.value === session.id) agent.repo.value = res.repo;
+    if (agent.conversationId.value === session.id) {
+      const known = agent.repos.value.some((r) => r.id === res.repo.id);
+      agent.repos.value = known ? agent.repos.value.map((r) => (r.id === res.repo.id ? res.repo : r)) : [...agent.repos.value, res.repo];
+    }
     return res.note;
   }
 
-  async function removeRepo(): Promise<void> {
+  const projects = ref<Project[]>([]);
+  async function refreshProjects(): Promise<void> {
+    projects.value = await agentApi.fetchProjects().catch(() => projects.value);
+  }
+
+  /** Sets the open conversation up from a project, or a new one when there is none. */
+  async function applyProject(id: string): Promise<void> {
+    errorMessage.value = null;
+    const session = activeSession.value ?? (await createNewSession());
+    if (!session) return;
+    try {
+      const project = await agentApi.applyProject(session.id, id);
+      if (agent.conversationId.value !== session.id) return;
+      agent.project.value = project;
+      if (project.targetUrl) {
+        session.targetUrl = project.targetUrl;
+        targetUrlInput.value = project.targetUrl;
+      }
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '项目没打开，再试一次';
+      void refreshProjects();
+    }
+  }
+
+  async function saveProject(input: { name: string; notes: string }): Promise<void> {
+    const id = agent.conversationId.value ?? undefined;
+    const saved = await agentApi.saveProject({
+      ...input,
+      targetUrl: targetUrlInput.value.trim(),
+      repos: agent.repos.value.filter((r) => r.state === 'ready').map((r) => ({ url: r.url, branch: r.baseBranch })),
+      conversationId: id,
+    });
+    if ((agent.conversationId.value ?? undefined) === id) agent.project.value = saved;
+    await refreshProjects();
+  }
+
+  async function removeProject(id: string): Promise<void> {
+    try {
+      await agentApi.deleteProject(id);
+      projects.value = projects.value.filter((p) => p.id !== id);
+      if (agent.project.value?.id === id) agent.project.value = null;
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '没删掉，再试一次';
+    }
+  }
+
+  async function removeRepo(repoId: string): Promise<void> {
     const id = agent.conversationId.value;
     if (!id) return;
     try {
-      await agentApi.removeRepo(id);
-      if (agent.conversationId.value === id) agent.repo.value = null;
+      await agentApi.removeRepo(id, repoId);
+      if (agent.conversationId.value === id) agent.repos.value = agent.repos.value.filter((r) => r.id !== repoId);
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '移除失败';
     }
@@ -159,6 +255,7 @@ export function useQaStudio() {
         void agent.open(list[0].id);
       }
       void inbox.refresh();
+      void refreshProjects();
     } catch (err) {
       errorMessage.value = err instanceof Error ? err.message : '连不上服务';
     } finally {
@@ -171,6 +268,7 @@ export function useQaStudio() {
     if (isReplaying.value || sessionId === activeSessionId.value) return;
     if (!sessions.value.some((s) => s.id === sessionId)) return;
     errorMessage.value = null;
+    uploads.show(activeSessionId.value, sessionId);
     activeSessionId.value = sessionId;
     replay.value = null;
     replayOutput.value = '';
@@ -201,6 +299,8 @@ export function useQaStudio() {
         model: selectedModel.value,
       });
       upsertSession(created);
+      // Files added before there was a session came here with it.
+      if (activeSessionId.value) uploads.show(activeSessionId.value, created.id);
       activeSessionId.value = created.id;
       syncControlsFromSession(created);
       activeTab.value = 'browser';
@@ -220,6 +320,7 @@ export function useQaStudio() {
       await api.deleteSession(sessionId);
       sessions.value = sessions.value.filter((s) => s.id !== sessionId);
       if (activeSessionId.value === sessionId) {
+        uploads.show(sessionId, sessions.value[0]?.id ?? null);
         activeSessionId.value = sessions.value[0]?.id ?? null;
         syncControlsFromSession(activeSession.value);
         void agent.open(activeSessionId.value);
@@ -240,16 +341,18 @@ export function useQaStudio() {
     }
   }
 
-  async function sendPrompt(promptText: string): Promise<void> {
+  /** `withFiles`: typed in the input box, so what waits there goes along. */
+  async function sendPrompt(promptText: string, withFiles = false): Promise<void> {
     const trimmed = promptText.trim();
-    if (!trimmed) return;
+    const attached = withFiles ? uploads.take() : { files: [], back: () => undefined };
+    if (!trimmed && !attached.files.length) return;
     errorMessage.value = null;
 
-    const title = trimmed.split('\n')[0].slice(0, 24);
+    const title = (trimmed.split('\n')[0] || attached.files[0].name).slice(0, 24);
     let session = activeSession.value;
     if (!session) {
       session = await createNewSession(title);
-      if (!session) return;
+      if (!session) return attached.back();
     } else if (session.title === UNNAMED) {
       session.title = title;
       void api.updateSession(session.id, { title }).catch(() => undefined);
@@ -262,9 +365,10 @@ export function useQaStudio() {
       harness: selectedHarness.value,
       model: selectedModel.value,
       targetUrl: targetUrlInput.value.trim(),
-    });
-    // The input cleared itself on send: give the text back when it did not get through.
+    }, attached.files);
+    // The input cleared itself on send: give everything back when it did not get through.
     draft.value = sent ? '' : trimmed;
+    if (!sent) attached.back();
   }
 
   async function stopRun(): Promise<void> {
@@ -398,10 +502,20 @@ export function useQaStudio() {
     refreshReport,
     refreshFiles,
     switchRightTab,
-    repo: agent.repo,
+    repos: agent.repos,
+    spec: agent.spec,
+    isAgreeing,
+    agreeSpec,
+    dropSpec,
     repoPanelOpen,
     openRepo,
     removeRepo,
+    projects,
+    project: agent.project,
+    applyProject,
+    saveProject,
+    removeProject,
+    uploads,
     changes,
     isLoadingChanges,
     changesError,

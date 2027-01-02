@@ -8,8 +8,15 @@
 //   POST   /api/turns/{id}/stop                stop a turn
 //   POST   /api/turns/{id}/background          move its sandbox work to the background
 //   GET    /api/turns/{id}/steps               the turn's activity log
-//   GET, POST, DELETE /api/conversations/{id}/repo   its code repository: { url, branch?, token?, username? }
-//   GET    /api/conversations/{id}/changes     what changed in the repository, with the diff
+//   POST   /api/conversations/{id}/files?name= upload a file (the body is the file); send its id with a message
+//   GET, DELETE /api/conversations/{id}/files/{fileId}   the original; take back one that was not sent
+//   GET, POST /api/conversations/{id}/repos    its code repositories; fetch one: { url, branch?, token?, username? }
+//   DELETE /api/conversations/{id}/repos/{repoId}
+//   GET    /api/conversations/{id}/changes     what changed in each repository, with the diff
+//   GET    /api/conversations/{id}/spec        the plan; POST { answers? } agrees to it and returns what to say; DELETE drops it
+//   POST   /api/conversations/{id}/project     { projectId } sets it up from a project; the code follows over the events
+//   GET, POST /api/projects                    saved sets of repositories { name, repos: [{ url, branch? }], targetUrl?, notes? }
+//   DELETE /api/projects/{id}
 //   GET    /api/git/connections                hosts with a saved token; DELETE /api/git/connections/{id}
 //   GET    /api/inbox                          approvals, background work, memories, schedules
 //   POST   /api/approvals/{id}                 { decision: approve | deny, note? }; a form takes
@@ -20,17 +27,20 @@
 //   GET    /api/models                         roles and listed models; ?probe=1 tests each role
 import crypto from 'node:crypto';
 import type http from 'node:http';
-import { readJsonBody, sendError, sendJson } from '../http/util.js';
+import { BodyTooLarge, readBytes, readJsonBody, sendError, sendJson } from '../http/util.js';
 import type { QaSession } from '../types.js';
 import type { ApprovalCenter } from './approvals.js';
 import type { EventHub } from './events.js';
+import { MAX_FILES_PER_MESSAGE, UploadError, attachment, formatSize, type FileService } from './files/service.js';
 import type { GitConnections } from './git/connections.js';
 import type { RepoService } from './git/service.js';
 import type { JobManager } from './jobs.js';
 import type { MemoryBook } from './memory.js';
 import type { ModelRouter } from './model/router.js';
 import type { AgentRuntime } from './runtime.js';
+import type { ProjectBook } from './projects.js';
 import type { Scheduler } from './scheduler.js';
+import { agreedMessage, type SpecBook } from './spec.js';
 import type { AgentStore } from './store.js';
 import type { AgentEvent, Conversation } from './types.js';
 
@@ -45,6 +55,9 @@ export interface AgentRouteDeps {
   scheduler: Scheduler;
   repos: RepoService;
   connections: GitConnections;
+  files: FileService;
+  specs: SpecBook;
+  projects: ProjectBook;
   /** The QA session with this id, whose conversation is created on first use. */
   qaSession?(id: string): QaSession | undefined;
   /** Saves the target URL and sub-agent settings the UI sent with a message onto the QA session. */
@@ -56,6 +69,22 @@ export type AgentRouteHandler = (req: http.IncomingMessage, res: http.ServerResp
 
 function cleanPref(v: unknown): string | undefined {
   return typeof v === 'string' && v.trim() && v.length <= 200 ? v.trim() : undefined;
+}
+
+/** Pictures a browser can show without running anything. Every other file is a download. */
+const SHOWN: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp' };
+
+function sendFile(res: http.ServerResponse, name: string, bytes: Buffer): void {
+  const type = SHOWN[name.split('.').pop()?.toLowerCase() ?? ''];
+  res.writeHead(200, {
+    'Content-Type': type ?? 'application/octet-stream',
+    'Content-Length': bytes.length,
+    'Content-Disposition': `${type ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(name).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`)}`,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Cache-Control': 'private, max-age=3600',
+  });
+  res.end(bytes);
 }
 
 export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
@@ -128,10 +157,11 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       }
     }
 
-    const convMatch = /^\/api\/conversations\/([^/]+)(\/messages|\/events|\/repo|\/changes)?$/.exec(p);
+    const convMatch = /^\/api\/conversations\/([^/]+)(?:(\/messages|\/events|\/repos|\/changes|\/files|\/spec|\/project)(?:\/([^/]+))?)?$/.exec(p);
     if (convMatch) {
       const id = decodeURIComponent(convMatch[1]);
       const sub = convMatch[2] ?? '';
+      const item = convMatch[3] ? decodeURIComponent(convMatch[3]) : '';
       const conv = conversation(id);
       if (!conv) {
         sendError(res, 404, `Conversation not found: ${id}`);
@@ -146,7 +176,9 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           live: live ? { ...live, steps: store.listSteps(live.turnId) } : null,
           jobs: jobs.active(conv.id).filter((j) => j.background),
           approvals: store.listApprovals({ conversationId: conv.id, pending: true }),
-          repo: deps.repos.get(conv.id),
+          repos: deps.repos.list(conv.id),
+          spec: deps.specs.get(conv.id),
+          project: deps.projects.of(conv.id),
           lastEventId: hub.currentId(conv.id),
         });
         return true;
@@ -162,8 +194,18 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       if (sub === '/messages' && method === 'POST') {
         const body = await readJsonBody(req);
         const content = typeof body.content === 'string' ? body.content.trim() : '';
-        if (!content) {
+        const ids = Array.isArray(body.attachments) ? body.attachments.slice(0, MAX_FILES_PER_MESSAGE + 1) : [];
+        if (!content && !ids.length) {
           sendError(res, 400, 'content is required');
+          return true;
+        }
+        if (ids.length > MAX_FILES_PER_MESSAGE) {
+          sendError(res, 400, `一条消息最多带 ${MAX_FILES_PER_MESSAGE} 个文件`);
+          return true;
+        }
+        const files = ids.map((f) => (typeof f === 'string' ? deps.files.get(conv.id, f) : null));
+        if (!files.every((f) => f !== null)) {
+          sendError(res, 400, '有文件找不到了，重新传一次');
           return true;
         }
         if (content.length > 20_000) {
@@ -172,17 +214,47 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
         }
         const prefs = { harness: cleanPref(body.harness), model: cleanPref(body.model) };
         deps.onMessage?.(conv, { ...prefs, ...(typeof body.targetUrl === 'string' ? { targetUrl: body.targetUrl.trim() } : {}) });
-        const posted = runtime.postMessage(conv.id, content, prefs, cleanPref(body.clientId));
+        const posted = runtime.postMessage(conv.id, content, prefs, cleanPref(body.clientId), files.map(attachment));
         posted.done.catch((err) => console.error('[agent] turn failed:', err));
         sendJson(res, 202, { turnId: posted.turnId, userMessageId: posted.userMessageId, interjected: posted.interjected });
         return true;
       }
-      if (sub === '/repo') {
-        if (method === 'GET') {
-          sendJson(res, 200, { repo: deps.repos.get(conv.id) });
+      if (sub === '/files') {
+        const file = item ? deps.files.get(conv.id, item) : null;
+        if (item && !file) {
+          sendError(res, 404, '文件找不到了');
           return true;
         }
-        if (method === 'POST') {
+        try {
+          if (!file && method === 'POST') {
+            const bytes = await readBytes(req, deps.files.maxBytes);
+            sendJson(res, 201, { file: attachment(await deps.files.add(conv, url.searchParams.get('name') ?? '', bytes)) });
+            return true;
+          }
+          if (file && method === 'GET') {
+            const bytes = await deps.files.bytes(file);
+            if (!bytes) sendError(res, 404, '沙箱里已经没有这个文件了');
+            else sendFile(res, file.name, bytes);
+            return true;
+          }
+          if (file && method === 'DELETE') {
+            await deps.files.remove(file);
+            sendJson(res, 200, { deleted: file.id });
+            return true;
+          }
+        } catch (err) {
+          if (err instanceof BodyTooLarge) sendError(res, 413, `文件太大，最多 ${formatSize(deps.files.maxBytes)}`);
+          else if (err instanceof UploadError) sendError(res, err.status, err.message);
+          else throw err;
+          return true;
+        }
+      }
+      if (sub === '/repos') {
+        if (!item && method === 'GET') {
+          sendJson(res, 200, { repos: deps.repos.list(conv.id) });
+          return true;
+        }
+        if (!item && method === 'POST') {
           const body = await readJsonBody(req);
           const text = (v: unknown): string | undefined => (typeof v === 'string' && v.trim() && v.length <= 2000 ? v.trim() : undefined);
           const out = await deps.repos.open(conv, { url: text(body.url) ?? '', branch: text(body.branch), token: text(body.token), username: text(body.username) });
@@ -191,14 +263,45 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           else sendJson(res, 422, { error: out.error, needToken: out.needToken ?? null });
           return true;
         }
+        if (item && method === 'DELETE') {
+          if (deps.repos.detach(conv.id, item)) sendJson(res, 200, { deleted: item });
+          else sendError(res, 404, `Repository not found: ${item}`);
+          return true;
+        }
+      }
+      if (sub === '/project' && !item && method === 'POST') {
+        const body = await readJsonBody(req);
+        const project = typeof body.projectId === 'string' ? deps.projects.list().find((x) => x.id === body.projectId) : undefined;
+        if (!project) {
+          sendError(res, 404, '没有这个项目，可能已经删了');
+          return true;
+        }
+        // Not waited for: a clone can take minutes, and every step of it is an event.
+        void deps.projects.apply(conv, project).opened.catch(() => undefined);
+        sendJson(res, 200, { project });
+        return true;
+      }
+      if (sub === '/spec') {
+        if (method === 'GET') {
+          sendJson(res, 200, { spec: deps.specs.get(conv.id) });
+          return true;
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const spec = deps.specs.agree(conv.id, body.answers && typeof body.answers === 'object' ? (body.answers as Record<string, unknown>) : {});
+          if (spec) sendJson(res, 200, { spec, message: agreedMessage(spec) });
+          else sendError(res, 404, '还没有方案');
+          return true;
+        }
         if (method === 'DELETE') {
-          deps.repos.detach(conv.id);
-          sendJson(res, 200, { repo: null });
+          deps.specs.remove(conv.id);
+          sendJson(res, 200, { spec: null });
           return true;
         }
       }
       if (sub === '/changes' && method === 'GET') {
-        sendJson(res, 200, { changes: deps.repos.get(conv.id)?.state === 'ready' ? await deps.repos.changes(conv) : null });
+        const list = await deps.repos.changes(conv);
+        sendJson(res, 200, { changes: list.map((x) => ({ repoId: x.repo.id, changes: x.changes, error: x.error ?? null })) });
         return true;
       }
       if (sub === '/events' && method === 'GET') {
@@ -230,6 +333,32 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
         return true;
       }
       sendError(res, 405, 'Method not allowed');
+      return true;
+    }
+
+    if (p === '/api/projects') {
+      if (method === 'GET') {
+        sendJson(res, 200, { projects: deps.projects.list() });
+        return true;
+      }
+      if (method === 'POST') {
+        const body = await readJsonBody(req);
+        const saved = deps.projects.save({ name: body.name, repos: body.repos, targetUrl: body.targetUrl, notes: body.notes });
+        if (typeof saved === 'string') {
+          sendError(res, 422, saved);
+          return true;
+        }
+        const from = typeof body.conversationId === 'string' ? store.getConversation(body.conversationId) : null;
+        if (from) deps.projects.link(from, saved);
+        sendJson(res, 200, { project: saved });
+        return true;
+      }
+    }
+    const projectMatch = /^\/api\/projects\/([^/]+)$/.exec(p);
+    if (projectMatch && method === 'DELETE') {
+      const id = decodeURIComponent(projectMatch[1]);
+      if (deps.projects.remove(id)) sendJson(res, 200, { deleted: id });
+      else sendError(res, 404, `Project not found: ${id}`);
       return true;
     }
 
