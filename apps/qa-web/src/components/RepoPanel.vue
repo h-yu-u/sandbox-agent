@@ -160,7 +160,7 @@ onMounted(() => {
       </li>
     </ul>
 
-    <button v-if="!adding" type="button" class="repo-add" :disabled="pulling || busy" @click="startAdding">+ 再加一个仓库</button>
+    <button v-if="!adding && repos.length" type="button" class="repo-add" :disabled="pulling || busy" @click="startAdding">+ 再加一个仓库</button>
     <form v-else class="repo-form" autocomplete="off" @submit.prevent="submit">
       <label class="repo-field">
         <span>仓库地址</span>

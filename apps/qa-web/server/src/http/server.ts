@@ -64,16 +64,19 @@ export function artifactResponseHeaders(relPath: string): Record<string, string>
   return headers;
 }
 
+const UPLOAD_PATH = /^\/api\/conversations\/[^/?]+\/files(\?|$)/;
+
 /**
  * Refuses requests that do not come from this app's UI: a Host header
  * outside the allowlist (DNS rebinding), an Origin outside the allowlist
  * (another site in the user's browser), a state-changing request that is not
- * JSON (a cross-site form post), or a missing token when one is configured.
- * Returns an error message, or null when the request may proceed.
+ * JSON, or not plain bytes for an upload (a cross-site form post), or a
+ * missing token when one is configured. Returns an error message, or null when
+ * the request may proceed.
  */
 export function checkRequestAccess(
   cfg: Pick<AppConfig, 'accessToken' | 'allowedOrigins' | 'allowedHosts'>,
-  req: Pick<http.IncomingMessage, 'method' | 'headers'>,
+  req: Pick<http.IncomingMessage, 'method' | 'headers'> & { url?: string },
 ): string | null {
   const host = (req.headers.host ?? '').toLowerCase();
   if (!cfg.allowedHosts.includes(host)) return 'Host not allowed';
@@ -85,8 +88,10 @@ export function checkRequestAccess(
   if (method !== 'GET' && method !== 'HEAD') {
     const ct = String(req.headers['content-type'] ?? '');
     const hasBody = req.headers['content-length'] !== undefined && req.headers['content-length'] !== '0';
-    if ((hasBody || req.headers['transfer-encoding']) && !ct.toLowerCase().startsWith('application/json')) {
-      return 'Content-Type must be application/json';
+    // Types a form on another site cannot send. An upload is the file itself, so that one path takes bytes.
+    const wanted = UPLOAD_PATH.test(req.url ?? '') ? 'application/octet-stream' : 'application/json';
+    if ((hasBody || req.headers['transfer-encoding']) && !ct.toLowerCase().startsWith(wanted)) {
+      return `Content-Type must be ${wanted}`;
     }
   }
   if (cfg.accessToken) {

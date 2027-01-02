@@ -120,6 +120,15 @@ function goTo(conversationId: string): void {
   emit('selectSession', conversationId);
 }
 
+// Another conversation gets a fresh panel. One that the panel itself just started does not: its form is in use.
+const repoPanelKey = ref(0);
+watch(
+  () => props.activeSession?.id,
+  (_id, before) => {
+    if (before) repoPanelKey.value += 1;
+  },
+);
+
 const repoLabel = computed(() => {
   const list = props.repos;
   const moving = list.find((r) => r.state === 'cloning');
@@ -285,7 +294,7 @@ watch(
 
     <RepoPanel
       v-if="repoPanelOpen"
-      :key="activeSession?.id ?? 'new'"
+      :key="repoPanelKey"
       :repos="repos"
       :busy="isSandboxBusy"
       :open="openRepo"
