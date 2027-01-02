@@ -7,7 +7,7 @@ import { useAgentChat } from './useAgentChat';
 import { useInbox } from './useInbox';
 import { useUploads } from './useUploads';
 
-export type RightTab = 'browser' | 'changes' | 'report' | 'replay' | 'dev';
+export type RightTab = 'browser' | 'spec' | 'changes' | 'report' | 'replay' | 'dev';
 
 /** What the server calls a session nobody named; the first message names it. */
 const UNNAMED = '新会话';
@@ -64,6 +64,43 @@ export function useQaStudio() {
   });
 
   const uploads = useUploads(async () => (activeSession.value ?? (await createNewSession()))?.id ?? null);
+
+  // A new plan comes to the front: the work waits for it. Without one its tab is gone.
+  watch(
+    () => [agent.conversationId.value, agent.spec.value?.state === 'draft' ? agent.spec.value.version : null, !!agent.spec.value] as const,
+    ([id, version, there], [idBefore, versionBefore]) => {
+      if (!there && activeTab.value === 'spec') activeTab.value = 'browser';
+      else if (version && (id !== idBefore || version !== versionBefore) && !activeNeedHuman.value) activeTab.value = 'spec';
+    },
+  );
+
+  const isAgreeing = ref(false);
+  async function agreeSpec(answers: Record<string, string>): Promise<void> {
+    const id = agent.conversationId.value;
+    if (!id || isAgreeing.value) return;
+    isAgreeing.value = true;
+    try {
+      const res = await agentApi.agreeSpec(id, answers);
+      if (agent.conversationId.value !== id) return;
+      agent.spec.value = res.spec;
+      await sendPrompt(res.message);
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '没有记下来，再试一次';
+    } finally {
+      isAgreeing.value = false;
+    }
+  }
+
+  async function dropSpec(): Promise<void> {
+    const id = agent.conversationId.value;
+    if (!id) return;
+    try {
+      await agentApi.dropSpec(id);
+      if (agent.conversationId.value === id) agent.spec.value = null;
+    } catch (err) {
+      errorMessage.value = err instanceof Error ? err.message : '没删掉，再试一次';
+    }
+  }
 
   const countFiles = (list: RepoChanges[] | null): number => (list ?? []).reduce((n, c) => n + (c.changes?.files.length ?? 0), 0);
 
@@ -414,6 +451,10 @@ export function useQaStudio() {
     refreshFiles,
     switchRightTab,
     repos: agent.repos,
+    spec: agent.spec,
+    isAgreeing,
+    agreeSpec,
+    dropSpec,
     repoPanelOpen,
     openRepo,
     removeRepo,

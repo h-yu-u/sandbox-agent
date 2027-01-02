@@ -18,6 +18,7 @@ import type {
   Memory,
   MessageKind,
   Schedule,
+  Spec,
   Suggestion,
   Turn,
   TurnState,
@@ -128,6 +129,10 @@ CREATE TABLE IF NOT EXISTS code_repo (
   data TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS code_repo_conv ON code_repo (conversation_id);
+CREATE TABLE IF NOT EXISTS spec (
+  conversation_id TEXT PRIMARY KEY,
+  data TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS file (
   id TEXT PRIMARY KEY,
   conversation_id TEXT NOT NULL,
@@ -274,7 +279,7 @@ export class AgentStore {
       this.db.prepare('DELETE FROM step WHERE turn_id = ?').run(s(t.id));
       this.db.prepare('DELETE FROM job WHERE turn_id = ?').run(s(t.id));
     }
-    for (const table of ['job', 'approval', 'schedule', 'code_repo', 'file']) {
+    for (const table of ['job', 'approval', 'schedule', 'code_repo', 'file', 'spec']) {
       this.db.prepare(`DELETE FROM ${table} WHERE conversation_id = ?`).run(id);
     }
     this.db.prepare('DELETE FROM turn WHERE conversation_id = ?').run(id);
@@ -310,6 +315,23 @@ export class AgentStore {
       if (repo) this.saveRepo({ ...repo, id: `repo_${crypto.randomBytes(6).toString('hex')}`, pushedCommit: '' });
     }
     this.db.exec('DROP TABLE repo');
+  }
+
+  // ---- plans ----
+
+  getSpec(conversationId: string): Spec | null {
+    const row = this.db.prepare('SELECT data FROM spec WHERE conversation_id = ?').get(conversationId) as Row | undefined;
+    return row ? json<Spec | null>(row.data, null) : null;
+  }
+
+  saveSpec(spec: Spec): void {
+    this.db
+      .prepare('INSERT INTO spec (conversation_id, data) VALUES (?, ?) ON CONFLICT(conversation_id) DO UPDATE SET data = excluded.data')
+      .run(spec.conversationId, JSON.stringify(spec));
+  }
+
+  deleteSpec(conversationId: string): void {
+    this.db.prepare('DELETE FROM spec WHERE conversation_id = ?').run(conversationId);
   }
 
   // ---- files the user gave ----

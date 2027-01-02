@@ -1,6 +1,6 @@
 import { computed, onBeforeUnmount, ref } from 'vue';
 import * as api from '../services/agentApi';
-import type { AgentEvent, AgentMessage, Approval, Attachment, ChatItem, ConversationDetail, Job, Repo, TurnTrigger, TurnView } from '../types/agent';
+import type { AgentEvent, AgentMessage, Approval, Attachment, ChatItem, ConversationDetail, Job, Repo, Spec, TurnTrigger, TurnView } from '../types/agent';
 
 const isLocal = (m: AgentMessage): boolean => m.id.startsWith('local_');
 const isActive = (j: Job): boolean => j.background && (j.state === 'running' || j.state === 'queued');
@@ -17,6 +17,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
   const jobs = ref<Job[]>([]);
   const approvals = ref<Approval[]>([]);
   const repos = ref<Repo[]>([]);
+  const spec = ref<Spec | null>(null);
   const runningTurnId = ref<string | null>(null);
   const sending = ref(false);
   const error = ref<string | null>(null);
@@ -87,6 +88,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     jobs.value = d.jobs;
     approvals.value = d.approvals;
     repos.value = d.repos;
+    spec.value = d.spec;
     const next: Record<string, TurnView> = {};
     for (const t of d.turns) {
       next[t.id] = {
@@ -132,6 +134,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     jobs.value = [];
     approvals.value = [];
     repos.value = [];
+    spec.value = null;
     runningTurnId.value = null;
     sending.value = false;
     error.value = null;
@@ -249,6 +252,9 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
       case 'repos':
         repos.value = ev.repos;
         break;
+      case 'spec':
+        spec.value = ev.spec;
+        break;
       case 'inbox':
         options.onInbox?.();
         break;
@@ -357,6 +363,7 @@ export function useAgentChat(options: { onTurnEnd?: (turn: TurnView) => void; on
     items,
     jobs,
     repos,
+    spec,
     looseApprovals,
     runningTurnId,
     isRunning,

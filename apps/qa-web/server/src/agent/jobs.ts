@@ -63,6 +63,7 @@ function headlessContext(conversation: Conversation, signal: AbortSignal): ToolC
     childStep: () => '',
     endChildStep() {},
     useStrongModel() {},
+    wrapUp() {},
     askApproval: async () => ({ approved: false, state: 'cancelled', note: '' }),
     askInput: async () => ({ state: 'cancelled', values: {} }),
     backgroundRequested: new Promise(() => undefined),

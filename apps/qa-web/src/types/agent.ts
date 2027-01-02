@@ -179,6 +179,44 @@ export interface Changes {
   truncated: boolean;
 }
 
+export type SpecItemState = 'todo' | 'doing' | 'passed' | 'failed' | 'skipped';
+
+/** One part of the plan, with the bar it has to clear. */
+export interface SpecItem {
+  id: string;
+  title: string;
+  detail: string;
+  /** How to tell that it is done. */
+  done: string;
+  /** Which repository it changes. Empty when there is only one, or none. */
+  repo: string;
+  state: SpecItemState;
+  /** How it was checked, and what came of it. */
+  note: string;
+}
+
+export interface SpecQuestion {
+  id: string;
+  text: string;
+  /** Answers to pick from, the suggested one first. */
+  options: string[];
+  answer: string;
+}
+
+/** The plan of a piece of work. Nothing is built from a draft. */
+export interface Spec {
+  conversationId: string;
+  title: string;
+  summary: string;
+  items: SpecItem[];
+  questions: SpecQuestion[];
+  state: 'draft' | 'agreed' | 'done';
+  version: number;
+  agreedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 /** What changed in one repository. `changes` is null when it could not be read. */
 export interface RepoChanges {
   repoId: string;
@@ -246,6 +284,7 @@ export interface ConversationDetail {
   /** Approvals still waiting for the user. */
   approvals: Approval[];
   repos: Repo[];
+  spec: Spec | null;
   lastEventId: string;
 }
 
@@ -267,6 +306,7 @@ export type AgentEvent = EventBase &
     | { type: 'job'; job: Job }
     | { type: 'approval'; approval: Approval }
     | { type: 'repos'; repos: Repo[] }
+    | { type: 'spec'; spec: Spec | null }
     | { type: 'inbox' }
     | ({ type: 'status' } & TurnStatus)
     | { type: 'step'; step: AgentStep }

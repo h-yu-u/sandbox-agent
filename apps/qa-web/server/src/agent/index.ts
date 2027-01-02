@@ -24,6 +24,7 @@ import { loadModelConfig } from './model/config.js';
 import { ModelRouter } from './model/router.js';
 import { AgentRuntime, formatDuration } from './runtime.js';
 import { Scheduler, type RunOutcome } from './scheduler.js';
+import { SpecBook, specLines } from './spec.js';
 import { AgentStore } from './store.js';
 import type { SandboxBinding, SandboxOps } from './subagent.js';
 import { assistantTools, formatWhen } from './tools/assistant.js';
@@ -31,8 +32,9 @@ import { builtinTools, type SandboxResolver } from './tools/builtin.js';
 import { fileTools } from './tools/files.js';
 import { ToolRegistry, type ToolResult } from './tools/registry.js';
 import { repoTools } from './tools/repo.js';
+import { specTools } from './tools/spec.js';
 import { replayWork } from './tools/work.js';
-import type { Conversation, Job, Schedule, Suggestion } from './types.js';
+import type { Conversation, Job, Schedule, Spec, Suggestion } from './types.js';
 
 export interface AgentService {
   routes: AgentRouteHandler;
@@ -71,6 +73,12 @@ export function suggestSchedule(store: AgentStore, conv: Conversation, jobs: Job
     label: `测过 ${times} 次了，做成每天自动回归`,
     prompt: '把这个页面做成每天早上 9 点的定时回归。还没有录好的用例就先录一个核心流程，回放稳定以后再建定时任务。',
   };
+}
+
+/** A plan that waits for a yes gets a button for it, when nothing in it is open. */
+export function suggestAgreement(spec: Spec | null): Suggestion | null {
+  if (spec?.state !== 'draft' || spec.questions.some((q) => !q.answer)) return null;
+  return { label: '就按这个做', prompt: '就按这个方案做。' };
 }
 
 export function createAgentService(opts: {
@@ -166,6 +174,7 @@ export function createAgentService(opts: {
     maxBytes: envMs(env.AGENT_UPLOAD_MAX_MB, 50) * 1024 * 1024,
   });
 
+  const specs = new SpecBook(store, (spec, conversationId) => hub.emit(conversationId, { type: 'spec', spec }));
   const memory = new MemoryBook(store, inboxChanged);
 
   async function runSchedule(s: Schedule): Promise<RunOutcome> {
@@ -212,8 +221,9 @@ export function createAgentService(opts: {
   const scheduler = new Scheduler(store, runSchedule, { timezone: env.AGENT_TIMEZONE, onChange: inboxChanged });
 
   const tools = new ToolRegistry().register(
-    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, repos, files, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
+    ...builtinTools({ store, sandbox, sandboxes: resolver, jobs, repos, files, specs, backgroundAfterMs: envMs(env.AGENT_BACKGROUND_AFTER_MS, 5 * 60_000) }),
     ...fileTools({ files }),
+    ...specTools({ specs }),
     ...repoTools({ repos, connections }),
     ...assistantTools({ store, memory, scheduler, targetUrl }),
   );
@@ -251,6 +261,8 @@ export function createAgentService(opts: {
       if (!code.length) lines.push('- 没有代码仓库。用户给了仓库地址，或者要改某个仓库的代码时，用 repo_open 拉。');
       const sent = files.list(conv.id).filter((f) => f.messageId);
       if (sent.length) lines.push(`- 用户传过的文件（用 file_read 读）：${sent.slice(-20).map((f) => f.name).join('、')}`);
+      const spec = specs.get(conv.id);
+      if (spec) lines.push(...specLines(spec));
       const hosts = connections.list().map((c) => (c.account ? `${c.host}（${c.account}）` : c.host));
       if (hosts.length) lines.push(`- 已经存了访问令牌的 Git 服务：${hosts.join('、')}`);
       for (const j of jobs.active(conv.id)) {
@@ -269,7 +281,7 @@ export function createAgentService(opts: {
       const session = sessionOf(conv);
       return session ? { harness: session.harness, model: session.model || undefined } : {};
     },
-    suggest: (conv, done) => suggestSchedule(store, conv, done),
+    suggest: (conv, done) => suggestAgreement(specs.get(conv.id)) ?? suggestSchedule(store, conv, done),
   });
 
   const routes = createAgentRoutes({
@@ -284,6 +296,7 @@ export function createAgentService(opts: {
     repos,
     connections,
     files,
+    specs,
     qaSession: (id) => sessions.get(id),
     onMessage(conv, prefs) {
       const session = sessionOf(conv);

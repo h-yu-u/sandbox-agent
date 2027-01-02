@@ -107,6 +107,8 @@ interface LiveTurn {
   reply: string;
   steps: number;
   useStrong: boolean;
+  /** Set when a tool ended the work of this turn: what the last words should be about. */
+  wrapUp: string | null;
   waiting: string | null;
   lastChildLabel: string | null;
   quietTimer: NodeJS.Timeout | null;
@@ -339,6 +341,7 @@ export class AgentRuntime {
       reply: '',
       steps: 0,
       useStrong: false,
+      wrapUp: null,
       waiting: spec.waiting ?? null,
       lastChildLabel: null,
       quietTimer: null,
@@ -565,9 +568,11 @@ export class AgentRuntime {
       for (;;) {
         this.drainInbox(lt, messages);
         const overBudget = stats.tokens.input + stats.tokens.output > this.turnTokens;
-        const allowTools = stats.toolCalls < this.maxToolCalls && !overBudget && !lt.waiting;
+        const allowTools = stats.toolCalls < this.maxToolCalls && !overBudget && !lt.waiting && !lt.wrapUp;
         if (lt.waiting) {
           addNote(messages, `子 Agent 停下来等用户处理：${lt.waiting}。不要再调用工具，用一两句话告诉用户要在右侧浏览器里做什么，做完点“我已完成”。`);
+        } else if (lt.wrapUp) {
+          addNote(messages, lt.wrapUp);
         } else if (!allowTools) {
           addNote(messages, `本轮${overBudget ? ' token 预算已用完' : '工具调用次数已到上限'}。不要再调用工具，直接用一两句话告诉用户做到哪一步了、还差什么。`);
         }
@@ -805,6 +810,9 @@ export class AgentRuntime {
       },
       useStrongModel: () => {
         lt.useStrong = true;
+      },
+      wrapUp: (note) => {
+        lt.wrapUp = note;
       },
       askApproval: async (req) => {
         const { approval, settled } = this.deps.approvals.request({

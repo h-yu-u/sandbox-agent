@@ -1,16 +1,21 @@
 <script setup lang="ts">
 import type { QaSession, ReplayOverview, WorkspaceFileEntry } from '../types/qa';
 import { computed } from 'vue';
-import type { Repo, RepoChanges } from '../types/agent';
+import type { Repo, RepoChanges, Spec } from '../types/agent';
 import type { RightTab } from '../composables/useQaStudio';
 import ChangesPane from './ChangesPane.vue';
 import ReplayPane from './ReplayPane.vue';
 import ReportPane from './ReportPane.vue';
+import SpecPane from './SpecPane.vue';
+import { specBadge } from '../utils/agentHelpers';
 
 const props = defineProps<{
   session: QaSession | null;
   activeTab: RightTab;
   repos: Repo[];
+  /** The plan, when there is one. */
+  spec: Spec | null;
+  isAgreeing: boolean;
   changes: RepoChanges[] | null;
   isLoadingChanges: boolean;
   changesError: string | null;
@@ -26,6 +31,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   switchTab: [tab: RightTab];
+  agreeSpec: [answers: Record<string, string>];
+  dropSpec: [];
   refreshReport: [];
   refreshFiles: [];
   createSession: [];
@@ -53,6 +60,18 @@ const changedFiles = computed(() => (props.changes ?? []).reduce((n, c) => n + (
           @click="emit('switchTab', 'browser')"
         >
           浏览器
+        </button>
+        <button
+          v-if="spec"
+          type="button"
+          role="tab"
+          class="tab-btn"
+          :class="{ active: activeTab === 'spec' }"
+          :aria-selected="activeTab === 'spec'"
+          @click="emit('switchTab', 'spec')"
+        >
+          方案
+          <span class="tab-badge" :class="spec.state === 'draft' ? 'warn' : spec.state === 'done' ? 'passed' : 'info'">{{ specBadge(spec) }}</span>
         </button>
         <button
           type="button"
@@ -132,6 +151,8 @@ const changedFiles = computed(() => (props.changes ?? []).reduce((n, c) => n + (
           title="沙箱实时浏览器"
         />
       </div>
+
+      <SpecPane v-if="activeTab === 'spec' && spec" :spec="spec" :busy="isRunning" :sending="isAgreeing" @agree="(a) => emit('agreeSpec', a)" @drop="emit('dropSpec')" />
 
       <ChangesPane
         v-if="activeTab === 'changes'"

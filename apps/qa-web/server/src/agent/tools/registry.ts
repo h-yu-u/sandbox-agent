@@ -48,6 +48,8 @@ export interface ToolContext {
   endChildStep(id: string, ok: boolean, detail?: string): void;
   /** Switch the rest of the turn to the strong model. */
   useStrongModel(): void;
+  /** Nothing more to do in this turn: the model only gets to say this, without tools. */
+  wrapUp(note: string): void;
   /** Ask the user to approve something; resolves when they decide, or nobody does. */
   askApproval(req: { summary: string; risk?: string; jobId?: string; signal?: AbortSignal }): Promise<ApprovalAnswer>;
   /** Ask the user to fill something in. `values` is set only when they did. */

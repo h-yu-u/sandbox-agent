@@ -2,11 +2,11 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { Option, Select, Sender } from '@king-design/vue';
 import type { MessageSendPayload, SenderAttachment } from '@king-design/vue';
-import type { Approval, ChatItem, Inbox, Job, Repo } from '../types/agent';
+import type { Approval, ChatItem, Inbox, Job, Repo, Spec } from '../types/agent';
 import type { OpenRepoInput } from '../services/agentApi';
 import type { HarnessKind, ModelOption, QaSession } from '../types/qa';
 import { HARNESS_OPTIONS, QUICK_SCENARIOS } from '../utils/qaHelpers';
-import { formatElapsed } from '../utils/agentHelpers';
+import { formatElapsed, specBadge } from '../utils/agentHelpers';
 import { UPLOAD_LIMIT } from '../composables/useUploads';
 import AgentIcon from './AgentIcon.vue';
 import AttachmentChips from './AttachmentChips.vue';
@@ -32,6 +32,8 @@ const props = defineProps<{
   targetUrl: string;
   /** The code repositories of this conversation. */
   repos: Repo[];
+  /** The plan, when there is one. */
+  spec: Spec | null;
   repoPanelOpen: boolean;
   openRepo: (input: OpenRepoInput) => Promise<string>;
   harness: HarnessKind;
@@ -66,6 +68,7 @@ const emit = defineEmits<{
   stop: [];
   resumeAfterTakeover: [];
   openReport: [];
+  openSpec: [];
   loadSteps: [turnId: string];
   background: [turnId: string];
   decide: [approvalId: string, approve: boolean];
@@ -253,6 +256,10 @@ watch(
       >
         <AgentIcon name="git" :size="14" />
         <span class="context-text">{{ repoLabel }}</span>
+      </button>
+      <button v-if="spec" type="button" class="context-chip spec-chip" :class="spec.state" :title="spec.title" @click="emit('openSpec')">
+        <AgentIcon name="plan" :size="14" />
+        <span class="context-text">方案 {{ specBadge(spec) }}</span>
       </button>
       <label class="context-url">
         <AgentIcon name="globe" :size="14" />

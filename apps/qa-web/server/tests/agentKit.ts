@@ -15,12 +15,14 @@ import { ModelRouter } from '../src/agent/model/router.js';
 import type { ChatModel, ModelDelta, ModelRequest } from '../src/agent/model/types.js';
 import { AgentRuntime, type RuntimeDeps } from '../src/agent/runtime.js';
 import { Scheduler } from '../src/agent/scheduler.js';
+import { SpecBook } from '../src/agent/spec.js';
 import { AgentStore } from '../src/agent/store.js';
 import { assistantTools } from '../src/agent/tools/assistant.js';
 import { builtinTools } from '../src/agent/tools/builtin.js';
 import { fileTools } from '../src/agent/tools/files.js';
 import { ToolRegistry, type ToolResult } from '../src/agent/tools/registry.js';
 import { repoTools } from '../src/agent/tools/repo.js';
+import { specTools } from '../src/agent/tools/spec.js';
 import type { AgentEvent, Job } from '../src/agent/types.js';
 
 export class ScriptedModel implements ChatModel {
@@ -178,6 +180,7 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
     },
   });
   const files = new FileService({ store, sandbox, sandboxOf: async () => 'sb', ...opts.uploads });
+  const specs = new SpecBook(store, (spec, conversationId) => hub.emit(conversationId, { type: 'spec', spec }));
   const memory = new MemoryBook(store);
   const scheduler = new Scheduler(store, async () => ({ status: 'done', summary: '' }), { timezone: 'Asia/Taipei' });
   const tools = new ToolRegistry().register(
@@ -189,8 +192,10 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
       backgroundAfterMs: opts.backgroundAfterMs,
       repos,
       files,
+      specs,
     }),
     ...fileTools({ files }),
+    ...specTools({ specs }),
     ...repoTools({ repos, connections }),
     ...assistantTools({ store, memory, scheduler, targetUrl: () => targetUrl }),
   );
@@ -209,7 +214,7 @@ export function setup(script: (req: ModelRequest, n: number) => AsyncIterable<Mo
   if (!store.getConversation('qa_1')) store.createConversation({ id: 'qa_1', kind: 'side', title: 't', qaSessionId: 'qa_1' });
   const events: AgentEvent[] = [];
   hub.subscribe('qa_1', null, (e) => events.push(e));
-  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, repos, described, connections, files, backgroundDone };
+  return { store, hub, sandbox, running, model, router, runtime, events, jobs, approvals, memory, scheduler, tools, repos, described, connections, files, specs, backgroundDone };
 }
 
 /** Waits for something to become true, for a few seconds at most. */

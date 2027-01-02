@@ -236,6 +236,44 @@ export interface Schedule {
   createdAt: string;
 }
 
+export type SpecItemState = 'todo' | 'doing' | 'passed' | 'failed' | 'skipped';
+
+/** One part of the plan, with the bar it has to clear. */
+export interface SpecItem {
+  id: string;
+  title: string;
+  detail: string;
+  /** How to tell that it is done. */
+  done: string;
+  /** Which repository it changes. Empty when there is only one, or none. */
+  repo: string;
+  state: SpecItemState;
+  /** How it was checked, and what came of it. */
+  note: string;
+}
+
+export interface SpecQuestion {
+  id: string;
+  text: string;
+  /** Answers to pick from, the suggested one first. */
+  options: string[];
+  answer: string;
+}
+
+/** The plan of a piece of work. Nothing is built from a draft. */
+export interface Spec {
+  conversationId: string;
+  title: string;
+  summary: string;
+  items: SpecItem[];
+  questions: SpecQuestion[];
+  state: 'draft' | 'agreed' | 'done';
+  version: number;
+  agreedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type AgentEventBody =
   | {
       type: 'turn.start';
@@ -261,6 +299,8 @@ export type AgentEventBody =
   | { type: 'approval'; approval: Approval }
   /** A code repository of the conversation was fetched, changed or removed: all of them as they are now. */
   | { type: 'repos'; repos: Repo[] }
+  /** The plan was written, agreed to, or went on. */
+  | { type: 'spec'; spec: Spec | null }
   /** Approvals, tasks, memories or schedules changed somewhere: refetch the inbox. */
   | { type: 'inbox' }
   /** Events were missed (restart, or too far behind): reload the conversation. */

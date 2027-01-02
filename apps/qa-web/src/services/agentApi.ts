@@ -1,4 +1,4 @@
-import type { AgentEvent, AgentStep, Approval, Attachment, ConversationDetail, GitConnection, Inbox, Memory, Repo, RepoChanges, Schedule } from '../types/agent';
+import type { AgentEvent, AgentStep, Approval, Attachment, ConversationDetail, GitConnection, Inbox, Memory, Repo, RepoChanges, Schedule, Spec } from '../types/agent';
 
 /** What the server answered instead. */
 export class ApiError extends Error {
@@ -102,6 +102,15 @@ export function openRepo(conversationId: string, input: OpenRepoInput): Promise<
 
 export async function removeRepo(conversationId: string, repoId: string): Promise<void> {
   await json(`/api/conversations/${enc(conversationId)}/repos/${enc(repoId)}`, { method: 'DELETE' });
+}
+
+/** Agrees to the plan. The answer holds what to say in the chat, which is what starts the work. */
+export function agreeSpec(conversationId: string, answers: Record<string, string>): Promise<{ spec: Spec; message: string }> {
+  return json(`/api/conversations/${enc(conversationId)}/spec`, { method: 'POST', body: JSON.stringify({ answers }) });
+}
+
+export async function dropSpec(conversationId: string): Promise<void> {
+  await json(`/api/conversations/${enc(conversationId)}/spec`, { method: 'DELETE' });
 }
 
 export async function fetchChanges(conversationId: string): Promise<RepoChanges[]> {

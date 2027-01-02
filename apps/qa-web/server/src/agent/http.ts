@@ -13,6 +13,7 @@
 //   GET, POST /api/conversations/{id}/repos    its code repositories; fetch one: { url, branch?, token?, username? }
 //   DELETE /api/conversations/{id}/repos/{repoId}
 //   GET    /api/conversations/{id}/changes     what changed in each repository, with the diff
+//   GET    /api/conversations/{id}/spec        the plan; POST { answers? } agrees to it and returns what to say; DELETE drops it
 //   GET    /api/git/connections                hosts with a saved token; DELETE /api/git/connections/{id}
 //   GET    /api/inbox                          approvals, background work, memories, schedules
 //   POST   /api/approvals/{id}                 { decision: approve | deny, note? }; a form takes
@@ -35,6 +36,7 @@ import type { MemoryBook } from './memory.js';
 import type { ModelRouter } from './model/router.js';
 import type { AgentRuntime } from './runtime.js';
 import type { Scheduler } from './scheduler.js';
+import { agreedMessage, type SpecBook } from './spec.js';
 import type { AgentStore } from './store.js';
 import type { AgentEvent, Conversation } from './types.js';
 
@@ -50,6 +52,7 @@ export interface AgentRouteDeps {
   repos: RepoService;
   connections: GitConnections;
   files: FileService;
+  specs: SpecBook;
   /** The QA session with this id, whose conversation is created on first use. */
   qaSession?(id: string): QaSession | undefined;
   /** Saves the target URL and sub-agent settings the UI sent with a message onto the QA session. */
@@ -149,7 +152,7 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
       }
     }
 
-    const convMatch = /^\/api\/conversations\/([^/]+)(?:(\/messages|\/events|\/repos|\/changes|\/files)(?:\/([^/]+))?)?$/.exec(p);
+    const convMatch = /^\/api\/conversations\/([^/]+)(?:(\/messages|\/events|\/repos|\/changes|\/files|\/spec)(?:\/([^/]+))?)?$/.exec(p);
     if (convMatch) {
       const id = decodeURIComponent(convMatch[1]);
       const sub = convMatch[2] ?? '';
@@ -169,6 +172,7 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
           jobs: jobs.active(conv.id).filter((j) => j.background),
           approvals: store.listApprovals({ conversationId: conv.id, pending: true }),
           repos: deps.repos.list(conv.id),
+          spec: deps.specs.get(conv.id),
           lastEventId: hub.currentId(conv.id),
         });
         return true;
@@ -256,6 +260,24 @@ export function createAgentRoutes(deps: AgentRouteDeps): AgentRouteHandler {
         if (item && method === 'DELETE') {
           if (deps.repos.detach(conv.id, item)) sendJson(res, 200, { deleted: item });
           else sendError(res, 404, `Repository not found: ${item}`);
+          return true;
+        }
+      }
+      if (sub === '/spec') {
+        if (method === 'GET') {
+          sendJson(res, 200, { spec: deps.specs.get(conv.id) });
+          return true;
+        }
+        if (method === 'POST') {
+          const body = await readJsonBody(req);
+          const spec = deps.specs.agree(conv.id, body.answers && typeof body.answers === 'object' ? (body.answers as Record<string, unknown>) : {});
+          if (spec) sendJson(res, 200, { spec, message: agreedMessage(spec) });
+          else sendError(res, 404, '还没有方案');
+          return true;
+        }
+        if (method === 'DELETE') {
+          deps.specs.remove(conv.id);
+          sendJson(res, 200, { spec: null });
           return true;
         }
       }

@@ -5,6 +5,7 @@ import type { HarnessKind } from '../../types.js';
 import { fileBrief, type FileService } from '../files/service.js';
 import type { RepoService } from '../git/service.js';
 import type { JobHandle, JobManager } from '../jobs.js';
+import { specBrief, type SpecBook } from '../spec.js';
 import type { AgentStore } from '../store.js';
 import type { SandboxBinding, SandboxOps } from '../subagent.js';
 import type { Conversation } from '../types.js';
@@ -28,6 +29,8 @@ export interface BuiltinToolDeps {
   repos?: Pick<RepoService, 'ready' | 'changes' | 'touch'>;
   /** What the user uploaded. */
   files?: Pick<FileService, 'list'>;
+  /** The plan the work follows. */
+  specs?: Pick<SpecBook, 'get'>;
   /** Work running longer than this moves to the background. 0: never. */
   backgroundAfterMs?: number;
 }
@@ -130,7 +133,8 @@ export function builtinTools(deps: BuiltinToolDeps): ToolDef[] {
           const conv = ctx.conversation;
           const code = (deps.repos?.ready(conv.id) ?? []).filter((r) => r.sandboxId === binding.sandboxId);
           const files = (deps.files?.list(conv.id) ?? []).filter((f) => f.messageId && f.sandboxId === binding.sandboxId);
-          const task = [String(args.task), code.length ? repoBrief(code) : '', files.length ? fileBrief(files) : ''].filter(Boolean).join('\n\n');
+          const spec = deps.specs?.get(conv.id);
+          const task = [String(args.task), spec && spec.state !== 'done' ? specBrief(spec) : '', code.length ? repoBrief(code) : '', files.length ? fileBrief(files) : ''].filter(Boolean).join('\n\n');
           const result = await subAgentWork({ store, sandbox, binding, kind, harness, model: ctx.prefs.model, task }, jobCtx, hooks);
           if (!code.length || !deps.repos) return result;
           // What the sub-agent really changed, next to what it says it changed.

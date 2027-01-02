@@ -197,6 +197,18 @@ button:disabled {
   color: var(--err);
 }
 
+.context-chip.spec-chip {
+  flex: none;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.context-chip.spec-chip.draft {
+  border-color: #fcd9a0;
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
 .context-chip > svg,
 .context-url > svg {
   flex: none;
@@ -871,6 +883,11 @@ button:disabled {
 .tab-badge.info {
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.tab-badge.warn {
+  background: var(--warn-soft);
+  color: var(--warn);
 }
 
 .tab-badge.passed {

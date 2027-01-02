@@ -1,3 +1,5 @@
+import type { Spec } from '../types/agent';
+
 const WEEKDAYS = ['日', '一', '二', '三', '四', '五', '六', '日'];
 
 /** Says a cron expression in words when it is a common one, else returns it as is. */
@@ -33,4 +35,11 @@ export function formatTime(iso: string | null, timeZone?: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
   return d.toLocaleString('zh-CN', { hour12: false, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', timeZone });
+}
+
+/** How far the plan is, in a few characters. */
+export function specBadge(spec: Spec): string {
+  if (spec.state === 'draft') return '待确认';
+  const counted = spec.items.filter((i) => i.state !== 'skipped');
+  return `${counted.filter((i) => i.state === 'passed').length}/${counted.length}`;
 }
