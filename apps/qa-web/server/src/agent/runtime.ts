@@ -566,6 +566,8 @@ export class AgentRuntime {
 
     try {
       for (;;) {
+        // The user said something meanwhile: that may well need tools again.
+        if (lt.inbox.length) lt.wrapUp = null;
         this.drainInbox(lt, messages);
         const overBudget = stats.tokens.input + stats.tokens.output > this.turnTokens;
         const allowTools = stats.toolCalls < this.maxToolCalls && !overBudget && !lt.waiting && !lt.wrapUp;
@@ -712,6 +714,8 @@ export class AgentRuntime {
     if (lt.inbox.some((i) => i.redirect)) {
       return { content: JSON.stringify({ ok: false, skipped: true, reason: '用户刚改了方向，这一步没有执行。' }), ok: true };
     }
+    // Asked for in the same breath as the thing the turn now waits for.
+    if (lt.wrapUp) return { content: JSON.stringify({ ok: false, skipped: true, reason: '这一轮到此为止，这一步没有执行。' }), ok: true };
 
     const intent = typeof args.intent === 'string' ? truncate(args.intent.trim(), 40) : '';
     const headline = intent || def.template(args);
@@ -819,7 +823,8 @@ export class AgentRuntime {
           conversationId: conv.id,
           turnId: lt.id,
           jobId: req.jobId ?? null,
-          summary: truncate(req.summary.trim(), 300),
+          // Long enough for a list of repositories: nobody can agree to what is cut off.
+          summary: truncate(req.summary.trim(), 2000),
           risk: truncate(req.risk?.trim() ?? '', 300),
           signal: req.signal ?? signal,
         });

@@ -483,7 +483,7 @@ export class RepoService {
       return `${d.repo.path} ${size(d.changes)}，${isUpdate(d) ? `更新 ${kind} #${d.repo.request?.number}` : `开 ${kind} 合到 ${d.repo.baseBranch}`}${branches.length > 1 ? `，分支 ${d.branch}` : ''}`;
     };
     return {
-      summary: `推 ${list.length} 个仓库的改动：${list.map(line).join('；')}`,
+      summary: `推 ${list.length} 个仓库的改动：\n${list.map(line).join('；\n')}`,
       risk: `${branches.length > 1 ? '只推这些分支' : `只推 ${branches[0]} 分支`}，不直接改 ${bases}`,
     };
   }

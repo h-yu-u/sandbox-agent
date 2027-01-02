@@ -59,7 +59,7 @@ function drop(): void {
     <div class="spec-body">
       <p v-if="spec.summary" class="spec-summary">{{ spec.summary }}</p>
 
-      <section v-if="spec.questions.length" class="spec-questions" aria-labelledby="spec-questions">
+      <section v-if="spec.questions.length" class="spec-questions" :class="{ settled: !draft }" aria-labelledby="spec-questions">
         <h3 id="spec-questions">{{ draft ? '需要你定' : '你定过的' }}</h3>
         <div v-for="q in spec.questions" :key="q.id" class="spec-question">
           <p :id="`spec-q-${q.id}`">{{ q.text }}</p>
@@ -76,7 +76,7 @@ function drop(): void {
                 {{ o }}<span v-if="i === 0" class="spec-hint">建议</span>
               </button>
             </div>
-            <input v-model="answers[q.id]" class="spec-answer" type="text" maxlength="1000" :aria-labelledby="`spec-q-${q.id}`" :placeholder="q.options.length ? '或者自己写' : '写下你的决定'" />
+            <input :value="q.options.includes(answers[q.id]) ? '' : answers[q.id]" class="spec-answer" type="text" maxlength="1000" :aria-labelledby="`spec-q-${q.id}`" :placeholder="q.options.length ? '或者自己写' : '写下你的决定'" @input="(e) => (answers = { ...answers, [q.id]: (e.target as HTMLInputElement).value })" />
           </template>
           <p v-else class="spec-answered">{{ q.answer || '没有回答，由 Agent 判断' }}</p>
         </div>
@@ -203,6 +203,17 @@ function drop(): void {
   background: var(--surface);
 }
 
+/* Once answered, what matters is how far the parts are. */
+.spec-questions.settled {
+  order: 1;
+  gap: 8px;
+}
+
+.spec-questions.settled .spec-question {
+  gap: 1px;
+  font-size: 13px;
+}
+
 .spec-questions h3 {
   margin: 0;
   font-size: 13px;
@@ -271,6 +282,10 @@ function drop(): void {
 }
 
 .spec-answered {
+  font-weight: 500;
+}
+
+.spec-questions.settled .spec-question > p:first-child {
   color: var(--text-muted);
 }
 

@@ -232,6 +232,8 @@ export interface Spec {
   questions: SpecQuestion[];
   state: 'draft' | 'agreed' | 'done';
   version: number;
+  /** When this version was written. Only what the user says later can agree to it. */
+  writtenAt: string;
   agreedAt: string | null;
   createdAt: string;
   updatedAt: string;

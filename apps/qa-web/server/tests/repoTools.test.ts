@@ -121,7 +121,7 @@ describe('the repository tools', () => {
     fs.writeFileSync(path.join(api.repo.dir, 'orders.go'), 'package api // export\n');
     const { done } = kit.runtime.postMessage('qa_1', '做完提交');
     const card = await pending(kit);
-    expect(card.summary).toMatch(/^推 2 个仓库的改动：team\/shop-api 1 个文件（\+1 −1）/);
+    expect(card.summary).toMatch(/^推 2 个仓库的改动：\nteam\/shop-api 1 个文件（\+1 −1）/);
     kit.approvals.decide(card.id, true);
     await done;
     expect(kit.store.listApprovals()).toHaveLength(1);

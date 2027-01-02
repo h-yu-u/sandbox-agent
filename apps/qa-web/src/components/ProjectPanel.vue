@@ -20,6 +20,7 @@ const saving = ref(false);
 const error = ref('');
 const form = ref({ name: '', notes: '' });
 const nameBox = ref<HTMLInputElement | null>(null);
+const formBox = ref<HTMLFormElement | null>(null);
 
 const canSave = computed(() => props.repos.some((r) => r.state === 'ready') || !!props.targetUrl.trim());
 const replaces = computed(() => props.projects.some((p) => p.name.toLowerCase() === form.value.name.trim().toLowerCase()));
@@ -32,7 +33,10 @@ function start(): void {
   form.value = { name: props.current?.name ?? '', notes: props.current?.notes ?? '' };
   error.value = '';
   editing.value = true;
-  void nextTick(() => nameBox.value?.focus());
+  void nextTick(() => {
+    nameBox.value?.focus({ preventScroll: true });
+    formBox.value?.scrollIntoView({ block: 'nearest' });
+  });
 }
 
 async function submit(): Promise<void> {
@@ -61,7 +65,7 @@ function remove(p: Project): void {
       <button v-if="canSave && !editing" type="button" class="project-link" @click="start">{{ current ? '更新或另存' : '把这一组存成项目' }}</button>
     </div>
 
-    <form v-if="editing" class="project-form" autocomplete="off" @submit.prevent="submit">
+    <form v-if="editing" ref="formBox" class="project-form" autocomplete="off" @submit.prevent="submit">
       <label class="project-field">
         <span>名字</span>
         <input ref="nameBox" v-model="form.name" class="project-box" type="text" maxlength="60" placeholder="例如 商城" :disabled="saving" />

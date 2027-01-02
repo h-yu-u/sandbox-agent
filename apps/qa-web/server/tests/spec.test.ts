@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { createAgentRoutes } from '../src/agent/http.js';
 import { suggestAgreement } from '../src/agent/index.js';
 import { specLines } from '../src/agent/spec.js';
-import { claudeLine, ofType, say, setup, toolCall } from './agentKit.js';
+import type { ModelDelta } from '../src/agent/model/types.js';
+import { claudeLine, ofType, say, setup, toolCall, until } from './agentKit.js';
 
 const PLAN = {
   title: '订单导出',
@@ -19,9 +20,9 @@ const PLAN = {
 type Kit = ReturnType<typeof setup>;
 const conv = (kit: Kit) => kit.store.getConversation('qa_1')!;
 const plan = (kit: Kit, input: object = PLAN, agreed = false) => {
-  const spec = kit.specs.write(conv(kit), input, agreed);
+  const spec = kit.specs.write(conv(kit), input);
   if (typeof spec === 'string') throw new Error(spec);
-  return spec;
+  return agreed ? kit.specs.agree('qa_1')! : spec;
 };
 const lastResult = (kit: Kit) => JSON.parse(String(kit.model.calls.at(-1)!.messages.filter((m) => m.role === 'tool').pop()!.content));
 
@@ -50,6 +51,33 @@ describe('the plan', () => {
     const first = JSON.parse(String(kit.model.calls.at(-1)!.messages.find((m) => m.role === 'tool')!.content));
     expect(first).toMatchObject({ ok: false, error: expect.stringContaining('还没确认') });
     expect(kit.specs.get('qa_1')).toMatchObject({ state: 'agreed', agreedAt: expect.any(String), items: [{ state: 'doing' }, { state: 'todo' }], questions: [{ answer: '5 万条' }] });
+  });
+
+  it('does not take a yes nobody said', async () => {
+    const both = async function* (): AsyncIterable<ModelDelta> {
+      const call = (index: number, name: string, args: object): ModelDelta => ({ type: 'tool_call', index, id: `c${index}`, name, argsDelta: JSON.stringify(args) });
+      yield call(0, 'spec_write', { intent: '写', ...PLAN, agreed: true });
+      yield call(1, 'run_in_sandbox', { intent: '做', kind: 'code', task: '直接做' });
+      yield { type: 'done', finishReason: 'tool_calls' };
+    };
+    const kit = setup((_r, n) => (n === 1 ? both() : n === 3 ? toolCall('spec_update', { intent: '同意', agreed: true }) : say('等你确认。')));
+    await kit.runtime.postMessage('qa_1', '做订单导出').done;
+    // A first plan is a draft whatever the model says, and what it asked for along with it is not done.
+    expect(kit.specs.get('qa_1')).toMatchObject({ state: 'draft' });
+    expect(kit.sandbox.cmds).toEqual([]);
+    expect(String(kit.model.calls[1].messages.filter((m) => m.role === 'tool').pop()!.content)).toContain('"skipped":true');
+
+    // A turn nobody typed cannot agree either.
+    const spec = kit.specs.get('qa_1')!;
+    kit.store.saveSpec({ ...spec, writtenAt: new Date(Date.now() + 1000).toISOString() });
+    kit.runtime.trigger('qa_1', { trigger: 'job', label: '后台做完了', prompt: '[后台任务结果] {}' });
+    await until(() => kit.model.calls.length === 4 && !kit.runtime.runningTurn('qa_1'));
+    expect(lastResult(kit)).toMatchObject({ ok: false, error: expect.stringContaining('还没说过话') });
+    expect(kit.specs.get('qa_1')).toMatchObject({ state: 'draft' });
+
+    // Once there was a yes, a change the user asked for needs no second one.
+    kit.specs.agree('qa_1');
+    expect(kit.specs.write(conv(kit), PLAN, true)).toMatchObject({ state: 'agreed', version: 2 });
   });
 
   it('marks a part as passed only with what was checked, and is done when all are', async () => {

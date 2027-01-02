@@ -442,7 +442,7 @@ function stepState(s: AgentStep): 'run' | 'ok' | 'fail' | 'none' {
 
 /* A takeover request is an instruction: show all of it. */
 .phase-waiting .turn-headline {
-  white-space: normal;
+  white-space: pre-line;
 }
 
 /* done: folds into a quiet line */

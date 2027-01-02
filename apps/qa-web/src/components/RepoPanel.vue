@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref } from 'vue';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import * as api from '../services/agentApi';
 import type { GitConnection, Repo } from '../types/agent';
 import AgentIcon from './AgentIcon.vue';
@@ -101,6 +101,14 @@ async function forget(c: GitConnection): Promise<void> {
     said.value = { ...said.value, [NEW]: { error: err instanceof Error ? err.message : '没删掉，再试一次' } };
   }
 }
+
+// A project brought its own: the empty form is in the way then.
+watch(
+  () => props.repos.length,
+  (now, before) => {
+    if (now > before && !working.value && !form.value.url) adding.value = false;
+  },
+);
 
 onMounted(() => {
   void loadConnections();

@@ -435,7 +435,7 @@ describe('a repository in the sandbox', () => {
     const list = await svc.prepare(conv(), { title: '导出订单', body: '按日期导出。', branch: 'agent/export', repos: [{ name: 'shop-api', title: '导出接口' }, { name: 'team/shop' }] });
     expect(list.map((d) => [d.repo.path, d.branch, d.title])).toEqual([['team/shop-api', 'agent/export', '导出接口'], ['team/shop', 'agent/export', '导出订单']]);
     expect(svc.describe(list)).toEqual({
-      summary: '推 2 个仓库的改动：team/shop-api 1 个文件（+2 −0），开 PR 合到 main；team/shop 1 个文件（+1 −3），开 PR 合到 main',
+      summary: '推 2 个仓库的改动：\nteam/shop-api 1 个文件（+2 −0），开 PR 合到 main；\nteam/shop 1 个文件（+1 −3），开 PR 合到 main',
       risk: '只推 agent/export 分支，不直接改 main',
     });
     const done = [];

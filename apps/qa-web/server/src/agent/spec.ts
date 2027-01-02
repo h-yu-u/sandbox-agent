@@ -42,13 +42,15 @@ export class SpecBook {
   }
 
   /** Writes a plan, or a new version of it. What was already done and answered stays. A string says what is wrong. */
-  write(conv: Conversation, input: SpecInput, agreed = false): Spec | string {
+  write(conv: Conversation, input: SpecInput, settled = false): Spec | string {
     const title = text(input.title, 120);
     if (!title) return '方案要有标题';
     const given = objects(input.items);
     if (!given.length) return 'items 至少写一项';
     if (given.length > MAX_ITEMS) return `最多 ${MAX_ITEMS} 项，合并一些`;
     const before = this.get(conv.id);
+    // A change to what the user agreed to before. A first plan always waits for a yes.
+    const agreed = settled && !!before && before.state !== 'draft';
     const items: SpecItem[] = [];
     for (const [i, it] of given.entries()) {
       const name = text(it.title, 160);
@@ -83,10 +85,16 @@ export class SpecBook {
       questions,
       state: agreed ? 'agreed' : 'draft',
       version: (before?.version ?? 0) + 1,
+      writtenAt: now,
       agreedAt: agreed ? now : null,
       createdAt: before?.createdAt ?? now,
       updatedAt: now,
     });
+  }
+
+  /** The user said something since the plan was written. Without that nobody can have agreed to it. */
+  heard(spec: Spec): boolean {
+    return this.store.listMessages(spec.conversationId, 50).some((m) => m.role === 'user' && m.createdAt >= spec.writtenAt);
   }
 
   /** The user said yes, maybe with answers to what was open. */

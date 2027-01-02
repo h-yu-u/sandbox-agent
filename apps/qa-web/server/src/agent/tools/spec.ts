@@ -39,7 +39,7 @@ export function specTools(deps: { specs: SpecBook }): ToolDef[] {
             required: ['text'],
           },
         },
-        agreed: { type: 'boolean', description: '用户已经同意过，这次只是照他说的改，才设为 true' },
+        agreed: { type: 'boolean', description: '用户同意过上一版，这次只是照他说的改，才设为 true。第一版总要等用户确认' },
       },
       required: ['title', 'items'],
     },
@@ -49,10 +49,9 @@ export function specTools(deps: { specs: SpecBook }): ToolDef[] {
     target: (a) => (typeof a.title === 'string' ? a.title : undefined),
     template: () => '写一份方案给你确认',
     async run(args, ctx) {
-      const agreed = args.agreed === true;
-      const spec = specs.write(ctx.conversation, args, agreed);
+      const spec = specs.write(ctx.conversation, args, args.agreed === true);
       if (typeof spec === 'string') return { ok: false, summary: spec, content: { ok: false, error: spec } };
-      if (!agreed) ctx.wrapUp('方案已经显示在右侧，等用户确认。用两三句话说重点：打算怎么做、最需要用户定的是什么。不要把方案抄一遍，也不要现在动手。');
+      if (spec.state === 'draft') ctx.wrapUp('方案已经显示在右侧，等用户确认。用两三句话说重点：打算怎么做、最需要用户定的是什么。不要把方案抄一遍，也不要现在动手。');
       return {
         ok: true,
         summary: `${spec.items.length} 项${spec.questions.length ? `，${spec.questions.length} 个问题` : ''}`,
@@ -97,6 +96,7 @@ export function specTools(deps: { specs: SpecBook }): ToolDef[] {
       let spec = specs.get(id);
       if (!spec) return { ok: false, summary: '还没有方案', content: { ok: false, error: '还没有方案，先用 spec_write 写。' } };
       const answers = Object.fromEntries((Array.isArray(args.answers) ? args.answers : []).flatMap((a: unknown) => (a && typeof a === 'object' && 'id' in a && 'answer' in a ? [[String(a.id), a.answer]] : [])));
+      if (args.agreed === true && spec.state === 'draft' && !specs.heard(spec)) return { ok: false, summary: '用户还没回话', content: { ok: false, error: '方案写好以后用户还没说过话，不能算同意。等他确认。' } };
       if (args.agreed === true) spec = specs.agree(id, answers) ?? spec;
       else if (Object.keys(answers).length) spec = specs.answer(id, answers) ?? spec;
       let problems: string[] = [];

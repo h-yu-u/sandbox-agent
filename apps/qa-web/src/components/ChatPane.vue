@@ -308,7 +308,7 @@ watch(
       <span>{{ errorMessage }}</span>
     </div>
 
-    <div ref="listRef" class="chat-scroll">
+    <div ref="listRef" class="chat-scroll" :class="{ empty: items.length === 0 }">
       <div v-if="items.length === 0" class="empty-chat">
         <p class="empty-title">想做什么，直接说</p>
         <p class="empty-sub">

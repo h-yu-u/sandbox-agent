@@ -297,6 +297,11 @@ button:disabled {
   padding-top: 8px;
 }
 
+/* Read from the top, unlike a conversation. */
+.chat-scroll.empty {
+  flex-direction: column;
+}
+
 .empty-title {
   margin: 0 0 6px;
   font-size: 15px;
